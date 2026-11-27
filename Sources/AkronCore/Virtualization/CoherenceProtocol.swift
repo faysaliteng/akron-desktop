@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 public enum CoherenceProtocol {
-    public static let currentGuestAgentVersion = "2.0.0"
+    public static let currentGuestAgentVersion = "2.1.0"
 }
 
 /// Top-level guest application window metadata streamed over VirtIO-Serial (`org.akron.coherence.0`)
@@ -104,6 +104,7 @@ public struct CoherenceHostCommand: Codable, Equatable, Sendable {
     public var shell: String?
     public var guestPath: String?
     public var dataBase64: String?
+    public var port: Int?
 
     public init(
         cmd: String,
@@ -117,7 +118,8 @@ public struct CoherenceHostCommand: Codable, Equatable, Sendable {
         command: String? = nil,
         shell: String? = nil,
         guestPath: String? = nil,
-        dataBase64: String? = nil
+        dataBase64: String? = nil,
+        port: Int? = nil
     ) {
         self.cmd = cmd
         self.id = id
@@ -131,6 +133,7 @@ public struct CoherenceHostCommand: Codable, Equatable, Sendable {
         self.shell = shell
         self.guestPath = guestPath
         self.dataBase64 = dataBase64
+        self.port = port
     }
 
     public static func setCoherenceChrome(hideTaskbar: Bool) -> CoherenceHostCommand {
@@ -171,6 +174,10 @@ public struct CoherenceHostCommand: Codable, Equatable, Sendable {
 
     public static func ping(id: String = UUID().uuidString) -> CoherenceHostCommand {
         CoherenceHostCommand(cmd: "ping", id: id)
+    }
+
+    public static func attachCamera(port: Int) -> CoherenceHostCommand {
+        CoherenceHostCommand(cmd: "attachCamera", port: port)
     }
 
     public func encodedJSONLine() throws -> Data {

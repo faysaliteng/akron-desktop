@@ -514,6 +514,10 @@ final class CoherenceManager: ObservableObject {
                 session.isAgentConnected = connected
                 if connected {
                     self.sendCommand(.setCoherenceChrome(hideTaskbar: session.hideTaskbar), on: session)
+                    if controller.record.config.enableCamera,
+                       let camPort = controller.qemuBackend?.cameraUSBIPPort, camPort > 0 {
+                        self.sendCommand(.attachCamera(port: camPort), on: session)
+                    }
                 }
             }
         }

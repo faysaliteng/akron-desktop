@@ -654,6 +654,8 @@ public struct VMConfig: Codable, Identifiable, Equatable, Sendable {
     public var enableTPM2: Bool
     public var usbPassthroughDevices: [USBPassthroughFilter]
     public var guestToolsVersion: String?
+    public var enableCamera: Bool
+    public var preferredCameraUniqueID: String?
 
     public var resolvedHypervisorEngine: HypervisorEngine {
         if hypervisorEngine != .automatic {
@@ -718,7 +720,9 @@ public struct VMConfig: Codable, Identifiable, Equatable, Sendable {
         gpuAccelerationMode: GPUAccelerationMode = .autoMetal3D,
         enableTPM2: Bool? = nil,
         usbPassthroughDevices: [USBPassthroughFilter] = [],
-        guestToolsVersion: String? = nil
+        guestToolsVersion: String? = nil,
+        enableCamera: Bool = true,
+        preferredCameraUniqueID: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -780,6 +784,8 @@ public struct VMConfig: Codable, Identifiable, Equatable, Sendable {
         self.enableTPM2 = enableTPM2 ?? osFamily.isWindows
         self.usbPassthroughDevices = usbPassthroughDevices
         self.guestToolsVersion = guestToolsVersion
+        self.enableCamera = enableCamera
+        self.preferredCameraUniqueID = preferredCameraUniqueID
     }
 
     public init(from decoder: Decoder) throws {
@@ -849,6 +855,8 @@ public struct VMConfig: Codable, Identifiable, Equatable, Sendable {
         self.enableTPM2 = try c.decodeIfPresent(Bool.self, forKey: .enableTPM2) ?? osFamily.isWindows
         self.usbPassthroughDevices = try c.decodeIfPresent([USBPassthroughFilter].self, forKey: .usbPassthroughDevices) ?? []
         self.guestToolsVersion = try c.decodeIfPresent(String.self, forKey: .guestToolsVersion)
+        self.enableCamera = try c.decodeIfPresent(Bool.self, forKey: .enableCamera) ?? true
+        self.preferredCameraUniqueID = try c.decodeIfPresent(String.self, forKey: .preferredCameraUniqueID)
     }
 
     /// Returns true if hardware topology changed in a way that invalidates saved `state.vzsave`.

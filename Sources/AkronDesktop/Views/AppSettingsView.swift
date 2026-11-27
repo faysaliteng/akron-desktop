@@ -487,7 +487,8 @@ struct AppSettingsView: View {
         let hasFirmware = (try? QEMUHVFBackend.locateFirmware()) != nil
         let hasSwtpm = QEMUHVFBackend.isSwtpmInstalled
         let hasMetal = MTLCreateSystemDefaultDevice() != nil
-        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        let camStatus = MacCameraUSBIPServer.authorizationStatus()
+        let micStatus = MacCameraUSBIPServer.microphoneAuthorizationStatus()
         let hasSamba = QEMUHVFBackend.isSambaInstalled
 
         return Group {
@@ -528,7 +529,34 @@ struct AppSettingsView: View {
                 permissionRow("Hardware TPM 2.0 (swtpm)", ok: hasSwtpm, detail: hasSwtpm ? "swtpm TPM 2.0 ready for Windows 11" : "Install via `brew install swtpm`")
                 permissionRow("EDK2 ARM64 UEFI Firmware", ok: hasFirmware, detail: hasFirmware ? "edk2-aarch64-code.fd ready" : "Firmware not found")
                 permissionRow("Rosetta 2 Linux Translation", ok: appState.hostCapabilities.rosettaInstalled, detail: appState.hostCapabilities.rosettaInstalled ? "Ready for x86_64 binaries" : "Optional")
-                permissionRow("Host Microphone Input", ok: micStatus == .authorized, detail: micStatus == .authorized ? "Authorized for hda-duplex" : "Using hda-output fallback")
+                HStack {
+                    permissionRow("Host Camera Sharing (FaceTime / iPhone)", ok: camStatus == .authorized, detail: camStatus == .authorized ? "Authorized for UVC USB/IP bridge" : "Click Grant Access to enable live webcam")
+                    if camStatus != .authorized {
+                        Button("Grant Access") {
+                            Task {
+                                let granted = await MacCameraUSBIPServer.requestCameraPermissionIfNeeded()
+                                if !granted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                HStack {
+                    permissionRow("Host Microphone Input (hda-micro)", ok: micStatus == .authorized, detail: micStatus == .authorized ? "Authorized for duplex speaker & mic" : "Grant mic access for Windows audio input")
+                    if micStatus != .authorized {
+                        Button("Grant Access") {
+                            Task {
+                                let granted = await MacCameraUSBIPServer.requestMicrophonePermissionIfNeeded()
+                                if !granted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
                 permissionRow("Samba SMB Folder Sharing", ok: hasSamba, detail: hasSamba ? "SMB share \\\\10.0.2.4\\qemu active" : "USB FAT fallback active")
             }
         }

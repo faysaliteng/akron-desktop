@@ -238,6 +238,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>Akron Desktop shares your Mac camera with Windows and Linux virtual machines when Camera Passthrough is enabled.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Akron Desktop shares your Mac microphone with virtual machines when Audio Input is enabled.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSAppTransportSecurity</key>

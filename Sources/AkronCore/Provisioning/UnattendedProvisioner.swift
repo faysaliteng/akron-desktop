@@ -448,7 +448,7 @@ public enum UnattendedProvisioner {
             }
         }
 
-        let driverFamilies = ["viogpudo", "NetKVM", "vioscsi", "vioserial", "Balloon", "vioinput", "viostor", "viofs"]
+        let driverFamilies = ["viogpudo", "NetKVM", "vioscsi", "vioserial", "Balloon", "vioinput", "viostor", "viofs", "viorng", "pvpanic", "fwcfg"]
         for fam in driverFamilies {
             guard let famEntry = rootEntries.first(where: { $0.isDir && $0.name.lowercased() == fam.lowercased() }) else { continue }
             let subEntries = try listDir(lba: famEntry.lba, size: famEntry.size)
@@ -469,14 +469,39 @@ public enum UnattendedProvisioner {
             }
         }
 
+        // Bundle WHLK-signed Windows 11 ARM64 USB/IP VHCI driver (Mac FaceTime / Continuity Camera bridge)
+        let cachedUSBip = destinationISO.deletingLastPathComponent().appendingPathComponent("USBip-0.9.8.1-arm64.exe")
+        if !fm.fileExists(atPath: cachedUSBip.path) {
+            let dlProc = Process()
+            dlProc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+            dlProc.arguments = ["-fsSL", "--retry", "3", "-o", cachedUSBip.path, "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-arm64.exe"]
+            dlProc.standardOutput = FileHandle.nullDevice
+            dlProc.standardError = FileHandle.nullDevice
+            try? dlProc.run()
+            dlProc.waitUntilExit()
+        }
+        if fm.fileExists(atPath: cachedUSBip.path) {
+            try? fm.copyItem(at: cachedUSBip, to: stagingDir.appendingPathComponent("USBip-arm64.exe"))
+        }
+
         let installCmd = """
         @echo off
-        echo Installing Akron Windows 11 ARM64 VirtIO Drivers and Coherence Agent...
+        echo Installing Akron Windows 11 ARM64 VirtIO Drivers, Mac Camera Driver, and Coherence Agent...
         if exist "%~dp0cert\\Virtio_Win_Red_Hat_CA.cer" (
             certutil -addstore -f "Root" "%~dp0cert\\Virtio_Win_Red_Hat_CA.cer" >nul 2>&1
             certutil -addstore -f "TrustedPublisher" "%~dp0cert\\Virtio_Win_Red_Hat_CA.cer" >nul 2>&1
         )
         pnputil /add-driver "%~dp0*.inf" /subdirs /install
+        if not exist "%ProgramFiles%\\USBip\\usbip.exe" (
+            if exist "%~dp0USBip-arm64.exe" (
+                echo Installing Akron Mac Camera USB/IP VHCI Driver...
+                "%~dp0USBip-arm64.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /MERGETASKS="!desktopicon"
+            )
+        )
+        del /F /Q "%PUBLIC%\\Desktop\\USBip.lnk" >nul 2>&1
+        if exist "%ProgramFiles%\\USBip\\usbip.exe" (
+            "%ProgramFiles%\\USBip\\usbip.exe" attach -r 10.0.2.2 -b 1-1 --once >nul 2>&1
+        )
         call "%~dp0Install-AkronGuestTools.cmd"
         bcdedit /set {current} bootstatuspolicy ignoreallfailures >nul 2>&1
         bcdedit /set {default} bootstatuspolicy ignoreallfailures >nul 2>&1
@@ -492,12 +517,14 @@ public enum UnattendedProvisioner {
         return destinationISO
     }
 
-    // MARK: - Akron Coherence & MCP Guest Agent Bundle (v2.0.0)
+    // MARK: - Akron Coherence & MCP Guest Agent Bundle (v2.1.0)
 
     public static func buildWindowsCoherenceAgentPS1() -> String {
         return #"""
 $ErrorActionPreference = 'SilentlyContinue'
-$AkronAgentVersion = '2.0.0'
+$AkronAgentVersion = '2.1.0'
+$script:AkronCameraPort = 3240
+$script:LastCameraCheck = [DateTime]::MinValue
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @"
 using System;
@@ -690,6 +717,13 @@ function Invoke-HostCommand([string]$line, [System.IO.StreamWriter]$writer) {
                     }
                 }
             }
+            "attachCamera" {
+                if ($obj.port -and [int]$obj.port -gt 0) {
+                    $script:AkronCameraPort = [int]$obj.port
+                }
+                $script:LastCameraCheck = [DateTime]::MinValue
+                Sync-AkronCamera
+            }
         }
     } catch {
         try {
@@ -699,12 +733,177 @@ function Invoke-HostCommand([string]$line, [System.IO.StreamWriter]$writer) {
     }
 }
 
+function Sync-AkronCamera {
+    $now = [DateTime]::UtcNow
+    if (($now - $script:LastCameraCheck).TotalSeconds -lt 6) { return }
+    $script:LastCameraCheck = $now
+    $usbipExe = "$env:ProgramFiles\USBip\usbip.exe"
+    if (-not [System.IO.File]::Exists($usbipExe)) { return }
+    try {
+        $cams = @(Get-PnpDevice -Class Camera -Status OK -ErrorAction SilentlyContinue)
+        if ($cams.Count -gt 0) { return }
+    } catch {}
+    $probe = $null
+    try {
+        $probe = [System.Net.Sockets.TcpClient]::new()
+        $iar = $probe.BeginConnect("10.0.2.2", $script:AkronCameraPort, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne(180, $false)) { return }
+        $probe.EndConnect($iar)
+    } catch {
+        return
+    } finally {
+        if ($probe -ne $null) { try { $probe.Close() } catch {} }
+    }
+    try {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $usbipExe
+        $psi.Arguments = "-t $($script:AkronCameraPort) attach -r 10.0.2.2 -b 1-1 --once"
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        if ($p -ne $null) { $p.WaitForExit(3000) | Out-Null }
+    } catch {}
+}
+
+$coherenceWorkerScript = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$AkronAgentVersion = '2.1.0'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class AkronWin32Stream {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    public static bool GetVisibleBounds(IntPtr hWnd, out RECT bounds) {
+        if (DwmGetWindowAttribute(hWnd, 9, out bounds, Marshal.SizeOf(typeof(RECT))) == 0) {
+            if ((bounds.Right - bounds.Left) > 0 && (bounds.Bottom - bounds.Top) > 0) return true;
+        }
+        return GetWindowRect(hWnd, out bounds);
+    }
+
+    public static List<object> SnapshotWindows() {
+        var list = new List<object>();
+        int z = 0;
+        EnumWindows((hWnd, lParam) => {
+            if (!IsWindowVisible(hWnd)) return true;
+            int cloaked = 0;
+            if (DwmGetWindowAttribute(hWnd, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+            var sbClass = new StringBuilder(128);
+            GetClassName(hWnd, sbClass, sbClass.Capacity);
+            string cls = sbClass.ToString();
+            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" || cls == "Windows.UI.Core.CoreWindow") return true;
+            int exStyle = GetWindowLong(hWnd, -20);
+            if ((exStyle & 0x00000080) != 0) return true;
+            var sbTitle = new StringBuilder(256);
+            GetWindowText(hWnd, sbTitle, sbTitle.Capacity);
+            string title = sbTitle.ToString().Trim();
+            if (string.IsNullOrEmpty(title)) return true;
+            RECT r;
+            if (!GetVisibleBounds(hWnd, out r)) return true;
+            int w = r.Right - r.Left, h = r.Bottom - r.Top;
+            if (w < 80 || h < 60) return true;
+            uint pid = 0;
+            GetWindowThreadProcessId(hWnd, out pid);
+            string app = "Windows";
+            try { app = Process.GetProcessById((int)pid).ProcessName; } catch {}
+            list.Add(new { hwnd = hWnd.ToInt64(), title = title, appName = app, x = r.Left, y = r.Top, width = w, height = h, zOrder = z++, isMinimized = IsIconic(hWnd) });
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+
+    public static void SetTaskbarVisible(bool visible) {
+        IntPtr tray = FindWindow("Shell_TrayWnd", null);
+        if (tray != IntPtr.Zero) ShowWindow(tray, visible ? 5 : 0);
+    }
+}
+"@
+
 $tcpListener = $null
-$rpcListener = $null
 try {
     $tcpListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any, 29541)
     $tcpListener.Start()
 } catch {}
+$pipePath = "\\.\Global\org.akron.coherence.0"
+
+while ($true) {
+    $stream = $null
+    $tcpClient = $null
+    try {
+        if ($tcpListener -ne $null -and $tcpListener.Pending()) {
+            $tcpClient = $tcpListener.AcceptTcpClient()
+            $stream = $tcpClient.GetStream()
+        } elseif ([System.IO.File]::Exists($pipePath)) {
+            $stream = [System.IO.File]::Open($pipePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+        } else {
+            Start-Sleep -Milliseconds 250
+            continue
+        }
+
+        $writer = [System.IO.StreamWriter]::new($stream, [System.Text.UTF8Encoding]::new($false))
+        $writer.AutoFlush = $true
+        $reader = [System.IO.StreamReader]::new($stream, [System.Text.UTF8Encoding]::new($false))
+        $writer.WriteLine((@{ type = "hello"; agentVersion = $AkronAgentVersion; osType = "windows" } | ConvertTo-Json -Compress))
+        $readTask = $reader.ReadLineAsync()
+
+        while ($true) {
+            if ($readTask.IsCompleted) {
+                $cmdLine = $readTask.Result
+                if ($cmdLine -ne $null) {
+                    try {
+                        $obj = $cmdLine | ConvertFrom-Json
+                        switch ($obj.cmd) {
+                            "setCoherenceChrome" { [AkronWin32Stream]::SetTaskbarVisible((-not [bool]$obj.hideTaskbar)) }
+                            "focusWindow" { $h = [IntPtr][Int64]$obj.hwnd; [AkronWin32Stream]::ShowWindow($h, 9) | Out-Null; [AkronWin32Stream]::SetForegroundWindow($h) | Out-Null }
+                            "moveResizeWindow" { $h = [IntPtr][Int64]$obj.hwnd; [AkronWin32Stream]::MoveWindow($h, [int]$obj.x, [int]$obj.y, [int]$obj.width, [int]$obj.height, $true) | Out-Null }
+                            "closeWindow" { $h = [IntPtr][Int64]$obj.hwnd; [AkronWin32Stream]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }
+                            "launchApp" { if (-not [string]::IsNullOrWhiteSpace([string]$obj.command)) { Start-Process -FilePath ([string]$obj.command) } }
+                        }
+                    } catch {}
+                    $readTask = $reader.ReadLineAsync()
+                }
+            }
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $wins = [AkronWin32Stream]::SnapshotWindows()
+            $payload = @{ type = "windows"; agentVersion = $AkronAgentVersion; osType = "windows"; screenW = $bounds.Width; screenH = $bounds.Height; windows = $wins } | ConvertTo-Json -Compress -Depth 4
+            $writer.WriteLine($payload)
+            Start-Sleep -Milliseconds 35
+        }
+    } catch {
+        [AkronWin32Stream]::SetTaskbarVisible($true)
+        if ($stream -ne $null) { try { $stream.Dispose() } catch {} }
+        if ($tcpClient -ne $null) { try { $tcpClient.Close() } catch {} }
+        Start-Sleep -Milliseconds 400
+    }
+}
+'@
+
+$psWorker = [powershell]::Create()
+$psWorker.AddScript($coherenceWorkerScript) | Out-Null
+$null = $psWorker.BeginInvoke()
+
+$rpcListener = $null
 try {
     $rpcListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any, 29542)
     $rpcListener.Start()
@@ -730,57 +929,11 @@ function Service-PendingRPC {
     }
 }
 
-$pipePath = "\\.\Global\org.akron.coherence.0"
+# Main loop: strictly dedicated to low-latency RPC (port 29542) + Mac Camera USB/IP watchdog (never blocks on vioserial!)
 while ($true) {
     Service-PendingRPC
-    $stream = $null
-    $tcpClient = $null
-    try {
-        if ([System.IO.File]::Exists($pipePath)) {
-            $stream = [System.IO.File]::Open($pipePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
-        } elseif ($tcpListener -ne $null -and $tcpListener.Pending()) {
-            $tcpClient = $tcpListener.AcceptTcpClient()
-            $stream = $tcpClient.GetStream()
-        } else {
-            Start-Sleep -Milliseconds 200
-            continue
-        }
-
-        $writer = [System.IO.StreamWriter]::new($stream, [System.Text.UTF8Encoding]::new($false))
-        $writer.AutoFlush = $true
-        $reader = [System.IO.StreamReader]::new($stream, [System.Text.UTF8Encoding]::new($false))
-        $helloPayload = @{ type = "hello"; agentVersion = $AkronAgentVersion; osType = "windows" } | ConvertTo-Json -Compress
-        $writer.WriteLine($helloPayload)
-        $readTask = $reader.ReadLineAsync()
-
-        while ($true) {
-            Service-PendingRPC
-            if ($readTask.IsCompleted) {
-                $cmdLine = $readTask.Result
-                if ($cmdLine -ne $null) {
-                    Invoke-HostCommand $cmdLine $writer
-                    $readTask = $reader.ReadLineAsync()
-                }
-            }
-            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $wins = [AkronWin32]::SnapshotWindows()
-            $payload = @{
-                type = "windows"
-                agentVersion = $AkronAgentVersion
-                osType = "windows"
-                screenW = $bounds.Width
-                screenH = $bounds.Height
-                windows = $wins
-            } | ConvertTo-Json -Compress -Depth 4
-            $writer.WriteLine($payload)
-            Start-Sleep -Milliseconds 35
-        }
-    } catch {
-        [AkronWin32]::SetTaskbarVisible($true)
-        if ($stream -ne $null) { try { $stream.Dispose() } catch {} }
-        if ($tcpClient -ne $null) { try { $tcpClient.Close() } catch {} }
-        Start-Sleep -Milliseconds 400
-    }
+    Sync-AkronCamera
+    Start-Sleep -Milliseconds 25
 }
 """#
     }
@@ -810,6 +963,7 @@ while ($true) {
         netsh advfirewall firewall set rule group="remote desktop" new enable=Yes >nul 2>&1
         netsh advfirewall firewall add rule name="Akron Coherence RPC" dir=in action=allow protocol=TCP localport=29541-29542 >nul 2>&1
         taskkill /F /IM wscript.exe >nul 2>&1
+        powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='powershell.exe'\\" | Where-Object { $_.CommandLine -match 'AkronCoherenceAgent' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
         start "" wscript.exe "%AKRON_DIR%\\Start-AkronCoherenceAgent.vbs"
         exit /b 0
         """.replacingOccurrences(of: "\n", with: "\r\n")
@@ -931,18 +1085,28 @@ echo "==> Installing Akron Linux Guest Tools, 3D Mesa & Rosetta 2 (v\(CoherenceP
 
 if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update
-    sudo apt-get install -y qemu-guest-agent spice-vdagent mesa-utils vulkan-tools cifs-utils python3 || true
+    sudo apt-get install -y qemu-guest-agent spice-vdagent mesa-utils vulkan-tools cifs-utils python3 linux-tools-generic usbip hwdata usbutils || true
 elif command -v dnf >/dev/null 2>&1; then
-    sudo dnf install -y qemu-guest-agent spice-vdagent mesa-dri-drivers mesa-vulkan-drivers cifs-utils python3 || true
+    sudo dnf install -y qemu-guest-agent spice-vdagent mesa-dri-drivers mesa-vulkan-drivers cifs-utils python3 usbip usbutils || true
 elif command -v pacman >/dev/null 2>&1; then
-    sudo pacman -Sy --noconfirm qemu-guest-agent spice-vdagent mesa vulkan-icd-loader cifs-utils python || true
+    sudo pacman -Sy --noconfirm qemu-guest-agent spice-vdagent mesa vulkan-icd-loader cifs-utils python usbip usbutils || true
 elif command -v zypper >/dev/null 2>&1; then
-    sudo zypper --non-interactive install qemu-guest-agent spice-vdagent Mesa-demo-x cifs-utils python3 || true
+    sudo zypper --non-interactive install qemu-guest-agent spice-vdagent Mesa-demo-x cifs-utils python3 usbip || true
 elif command -v apk >/dev/null 2>&1; then
-    sudo apk add --no-cache qemu-guest-agent spice-vdagent mesa-dri-gallium cifs-utils python3 || true
+    sudo apk add --no-cache qemu-guest-agent spice-vdagent mesa-dri-gallium cifs-utils python3 usbip || true
 fi
 
+sudo modprobe vhci-hcd 2>/dev/null || true
 sudo systemctl enable --now qemu-guest-agent spice-vdagentd 2>/dev/null || true
+
+sudo mkdir -p /usr/local/bin
+sudo tee /usr/local/bin/akron-attach-camera.sh >/dev/null <<'CAMEOF'
+#!/usr/bin/env bash
+PORT="${1:-3240}"
+sudo modprobe vhci-hcd 2>/dev/null || true
+sudo usbip --tcp-port "$PORT" attach -r 10.0.2.2 -b 1-1
+CAMEOF
+sudo chmod +x /usr/local/bin/akron-attach-camera.sh
 
 # Mount VirtioFS Mac Shared Folders (`akron-share`)
 sudo mkdir -p /mnt/shared /media/rosetta /opt/akron

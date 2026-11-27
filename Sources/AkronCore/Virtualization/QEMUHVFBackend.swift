@@ -43,6 +43,7 @@ public struct QEMURuntimeEndpoints: Codable, Equatable, Sendable {
     public var coherenceTCPPort: Int
     public var agentExecTCPPort: Int
     public var swtpmSocketPath: String?
+    public var cameraUSBIPPort: Int?
     public var displayWidth: Int
     public var displayHeight: Int
 
@@ -55,6 +56,7 @@ public struct QEMURuntimeEndpoints: Codable, Equatable, Sendable {
         coherenceTCPPort: Int,
         agentExecTCPPort: Int,
         swtpmSocketPath: String? = nil,
+        cameraUSBIPPort: Int? = nil,
         displayWidth: Int,
         displayHeight: Int
     ) {
@@ -66,6 +68,7 @@ public struct QEMURuntimeEndpoints: Codable, Equatable, Sendable {
         self.coherenceTCPPort = coherenceTCPPort
         self.agentExecTCPPort = agentExecTCPPort
         self.swtpmSocketPath = swtpmSocketPath
+        self.cameraUSBIPPort = cameraUSBIPPort
         self.displayWidth = displayWidth
         self.displayHeight = displayHeight
     }
@@ -87,6 +90,7 @@ public final class QEMUHVFBackend: @unchecked Sendable {
     public let endpointsFileURL: URL
     public private(set) var coherenceTCPPort: Int = 0
     public private(set) var agentExecTCPPort: Int = 0
+    public private(set) var cameraUSBIPPort: Int = 0
 
     public var onRunning: (@Sendable () -> Void)?
     public var onTerminated: (@Sendable (_ status: Int32, _ stderrText: String) -> Void)?
@@ -98,6 +102,7 @@ public final class QEMUHVFBackend: @unchecked Sendable {
 
     private var qemuProcess: Process?
     private var swtpmProcess: Process?
+    private let cameraServer = MacCameraUSBIPServer()
     private let qmpLock = NSLock()
     private var stderrBuffer = Data()
     private let stderrLock = NSLock()
@@ -249,6 +254,13 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         let shouldAttachTPM = config.enableTPM2 && caps.hasSwtpm && (incomingMigrationURL == nil || fm.fileExists(atPath: tpmDirURL.path))
         if shouldAttachTPM, let swtpmBin = Self.locateSwtpmBinary() {
             try startSwtpmDaemon(binary: swtpmBin, stateDir: tpmDirURL)
+        }
+
+        if config.enableCamera {
+            self.cameraUSBIPPort = (try? cameraServer.start(preferredPort: 3240, preferredDeviceID: config.preferredCameraUniqueID)) ?? 0
+        } else {
+            cameraServer.stop()
+            self.cameraUSBIPPort = 0
         }
 
         let pflashSize: Int64 = 67_108_864
@@ -752,14 +764,16 @@ public final class QEMUHVFBackend: @unchecked Sendable {
 
         // Audio (CoreAudio HDA)
         if enableHostAudio && (config.enableAudioOutput || config.enableAudioInput) {
-            let micAuthorized = (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
-            let hdaCodec = (config.enableAudioInput && micAuthorized) ? "hda-duplex,audiodev=snd0" : "hda-output,audiodev=snd0"
+            let hdaCodec = config.enableAudioInput ? "hda-micro,audiodev=snd0" : "hda-output,audiodev=snd0"
             args += [
                 "-audiodev", "coreaudio,id=snd0",
                 "-device", "ich9-intel-hda",
                 "-device", hdaCodec
             ]
         }
+
+        // Hardware VirtIO Entropy Generator (`viorng.sys`)
+        args += ["-device", "virtio-rng-pci"]
 
         // Always expose VirtIO-Serial bus for Coherence (and SPICE clipboard when enabled)
         args += ["-device", "virtio-serial-pci,id=vser0,max_ports=8"]
@@ -1095,7 +1109,13 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         }
     }
 
+    public func switchHostCamera(uniqueID: String?) {
+        cameraServer.switchCamera(deviceUniqueID: uniqueID)
+    }
+
     private func stopSwtpmDaemon() {
+        cameraServer.stop()
+        cameraUSBIPPort = 0
         if let proc = swtpmProcess, proc.isRunning {
             proc.terminate()
         }
@@ -1112,6 +1132,7 @@ public final class QEMUHVFBackend: @unchecked Sendable {
             coherenceTCPPort: coherenceTCPPort,
             agentExecTCPPort: agentExecTCPPort,
             swtpmSocketPath: hasTPM ? swtpmSocketURL.path : nil,
+            cameraUSBIPPort: cameraUSBIPPort > 0 ? cameraUSBIPPort : nil,
             displayWidth: max(1024, config.display.width),
             displayHeight: max(768, config.display.height)
         )

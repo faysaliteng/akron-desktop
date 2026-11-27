@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Testing
 @testable import AkronCore
@@ -122,7 +123,7 @@ struct ProductionSystemsTests {
 
         let ps1 = UnattendedProvisioner.buildWindowsCoherenceAgentPS1()
         #expect(ps1.contains("DwmGetWindowAttribute(hWnd, 9"))
-        #expect(ps1.contains("$AkronAgentVersion = '2.0.0'"))
+        #expect(ps1.contains("$AkronAgentVersion = '\(CoherenceProtocol.currentGuestAgentVersion)'"))
         #expect(ps1.contains("\"exec\""))
         #expect(ps1.contains("29542"))
 
@@ -261,5 +262,164 @@ struct ProductionSystemsTests {
         let reloaded = store.loadPreferences()
         #expect(reloaded.coherenceAutoEnterOnBoot == false)
         #expect(reloaded.showCoherenceOnboarding == false)
+    }
+
+    @Test("MacCameraUSBIPServer exposes byte-exact USB/IP UVC MJPEG descriptors, JPEG frames, virtio-rng, and hda-duplex")
+    func macCameraUSBIPProtocolAndUVCDescriptors() throws {
+        let server = MacCameraUSBIPServer()
+        let port = try server.start(preferredPort: 0)
+        defer { server.stop() }
+        #expect(port > 0)
+
+        func connectSocket() throws -> Int32 {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            #expect(fd >= 0)
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = UInt16(port).bigEndian
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            #expect(rc == 0)
+            return fd
+        }
+
+        func sendAll(_ fd: Int32, _ d: Data) {
+            d.withUnsafeBytes { raw in
+                let p = raw.bindMemory(to: UInt8.self).baseAddress!
+                var off = 0
+                while off < d.count {
+                    let n = Darwin.send(fd, p + off, d.count - off, 0)
+                    #expect(n > 0)
+                    off += n
+                }
+            }
+        }
+
+        func recvExact(_ fd: Int32, _ count: Int) -> Data {
+            var buf = Data(count: count)
+            var got = 0
+            buf.withUnsafeMutableBytes { raw in
+                let p = raw.bindMemory(to: UInt8.self).baseAddress!
+                while got < count {
+                    let n = Darwin.recv(fd, p + got, count - got, 0)
+                    #expect(n > 0)
+                    got += n
+                }
+            }
+            return buf
+        }
+
+        func be16(_ d: Data, _ o: Int) -> UInt16 { (UInt16(d[o]) << 8) | UInt16(d[o + 1]) }
+        func be32(_ d: Data, _ o: Int) -> UInt32 {
+            (UInt32(d[o]) << 24) | (UInt32(d[o + 1]) << 16) | (UInt32(d[o + 2]) << 8) | UInt32(d[o + 3])
+        }
+
+        // 1. OP_REQ_DEVLIST (0x8005)
+        do {
+            let fd = try connectSocket()
+            defer { close(fd) }
+            sendAll(fd, Data([0x01, 0x11, 0x80, 0x05, 0, 0, 0, 0]))
+            let hdr = recvExact(fd, 12)
+            #expect(be16(hdr, 0) == 0x0111)
+            #expect(be16(hdr, 2) == 0x0005)
+            #expect(be32(hdr, 4) == 0)
+            #expect(be32(hdr, 8) == 1)
+            let dev = recvExact(fd, 312)
+            let busid = String(decoding: dev[256..<288].prefix(while: { $0 != 0 }), as: UTF8.self)
+            #expect(busid == "1-1")
+            #expect(be32(dev, 296) == 3) // USB_SPEED_HIGH
+            #expect(be16(dev, 300) == 0x05AC)
+            #expect(be16(dev, 302) == 0x8514)
+            let intfs = recvExact(fd, 8)
+            #expect(intfs[0] == 0x0E && intfs[1] == 0x01)
+            #expect(intfs[4] == 0x0E && intfs[5] == 0x02)
+        }
+
+        // 2. OP_REQ_IMPORT (0x8003) + Control Descriptors + UVC Probe/Commit + Bulk IN JPEG Frame
+        let fd = try connectSocket()
+        defer { close(fd) }
+        var impReq = Data([0x01, 0x11, 0x80, 0x03, 0, 0, 0, 0])
+        var busBytes = Array("1-1".utf8)
+        busBytes.append(contentsOf: repeatElement(0, count: 32 - busBytes.count))
+        impReq.append(contentsOf: busBytes)
+        sendAll(fd, impReq)
+
+        let impHdr = recvExact(fd, 8)
+        #expect(be16(impHdr, 2) == 0x0003)
+        #expect(be32(impHdr, 4) == 0)
+        _ = recvExact(fd, 312)
+
+        func sendSubmit(seqnum: UInt32, dirIn: Bool, ep: UInt32, len: Int32, setup: [UInt8], payload: Data = Data()) -> (header: Data, payload: Data) {
+            var pkt = Data()
+            func put32(_ v: UInt32) {
+                pkt.append(UInt8((v >> 24) & 0xFF))
+                pkt.append(UInt8((v >> 16) & 0xFF))
+                pkt.append(UInt8((v >> 8) & 0xFF))
+                pkt.append(UInt8(v & 0xFF))
+            }
+            put32(1) // CMD_SUBMIT
+            put32(seqnum)
+            put32(0x00010002)
+            put32(dirIn ? 1 : 0)
+            put32(ep)
+            put32(0) // transfer_flags
+            put32(UInt32(bitPattern: len))
+            put32(0) // start_frame
+            put32(UInt32(bitPattern: -1)) // non-isoch
+            put32(0) // interval
+            pkt.append(contentsOf: setup)
+            if !dirIn && !payload.isEmpty {
+                pkt.append(payload)
+            }
+            sendAll(fd, pkt)
+
+            let rHdr = recvExact(fd, 48)
+            #expect(be32(rHdr, 0) == 3) // RET_SUBMIT
+            #expect(be32(rHdr, 4) == seqnum)
+            #expect(be32(rHdr, 8) == 0x00010002)
+            #expect(be32(rHdr, 12) == (dirIn ? 1 : 0))
+            #expect(be32(rHdr, 16) == ep)
+            #expect(be32(rHdr, 32) == UInt32(bitPattern: -1))
+            let actual = Int(Int32(bitPattern: be32(rHdr, 24)))
+            let rPay = (dirIn && actual > 0) ? recvExact(fd, actual) : Data()
+            return (rHdr, rPay)
+        }
+
+        let (_, devDesc) = sendSubmit(seqnum: 1, dirIn: true, ep: 0, len: 18, setup: [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0])
+        #expect(devDesc.count == 18)
+        #expect(devDesc[0] == 18 && devDesc[1] == 0x01)
+
+        let (_, cfgDesc) = sendSubmit(seqnum: 2, dirIn: true, ep: 0, len: 256, setup: [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01])
+        #expect(cfgDesc.count == 184)
+        #expect(Int(cfgDesc[2]) | (Int(cfgDesc[3]) << 8) == 184)
+        #expect(cfgDesc.suffix(7) == Data([7, 0x05, 0x81, 0x02, 0x00, 0x02, 0x00]))
+
+        let (_, probe) = sendSubmit(seqnum: 3, dirIn: true, ep: 0, len: 26, setup: [0xA1, 0x81, 0x00, 0x01, 0x01, 0x00, 26, 0])
+        #expect(probe.count == 26)
+        _ = sendSubmit(seqnum: 4, dirIn: false, ep: 0, len: 26, setup: [0x21, 0x01, 0x00, 0x02, 0x01, 0x00, 26, 0], payload: probe)
+
+        let (_, bulkFrame) = sendSubmit(seqnum: 5, dirIn: true, ep: 1, len: 65_536, setup: Array(repeating: 0, count: 8))
+        #expect(bulkFrame.count > 128)
+        #expect(bulkFrame[0] == 0x02)
+        #expect((bulkFrame[1] & 0x80) == 0x80)
+        #expect(bulkFrame[2] == 0xFF && bulkFrame[3] == 0xD8) // JPEG SOI
+        #expect(bulkFrame.range(of: Data([0xFF, 0xD9])) != nil) // JPEG EOI
+
+        // 3. Also verify virtio-rng-pci + hda-duplex are unconditionally present when audio input is enabled
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = VMBundleStore(rootDirectory: dir)
+        let rec = try store.createVM(config: VMConfig(name: "AudioRNG", osFamily: .windows11, enableAudioOutput: true, enableAudioInput: true))
+        let args = QEMUHVFBackend(config: rec.config, bundleURL: rec.bundleURL).buildArguments(
+            codePath: "/tmp/c.fd", varsPath: "/tmp/v.fd", consoleLogPath: "/tmp/c.log",
+            bootOnceFromISO: false, incomingMigrationPath: nil, enableHostAudio: true
+        ).joined(separator: " ")
+        #expect(args.contains("hda-micro,audiodev=snd0"))
+        #expect(args.contains("virtio-rng-pci"))
     }
 }

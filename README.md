@@ -57,6 +57,11 @@ GitHub Releases & Appcast XML update checker with semantic version comparison, `
 
 ![Auto Updater](docs/screenshots/07-auto-updater.png)
 
+### 8. Native M-Series Mac Camera, Microphone & Apple Silicon Driver Suite
+Shares your M1/M2/M3/M4 built-in MacBook Camera, Continuity iPhone Camera, or external webcam into Windows 11 & Linux via an on-demand `AVFoundation` -> USB/IP UVC 1.1 High-Speed MJPEG bridge (`10.0.2.2:3240`), alongside full-duplex CoreAudio speaker + microphone (`hda-micro`), hardware entropy (`virtio-rng-pci`), and `akron-guest-tools.iso` (`v2.1.0` with WHLK-signed ARM64 USB/IP VHCI & all VirtIO drivers).
+
+![Windows 11 Live Mac Camera](docs/screenshots/08-windows11-mac-camera-live.png)
+
 ---
 
 ## Architecture & `.akronvm` Bundle Format
@@ -82,9 +87,11 @@ Windows 11 (Parallels)-8819d970.akronvm/
 
 ---
 
-## Display, 3D GPU, TPM 2.0 & USB 3.0 Passthrough
+## Display, 3D GPU, Mac Camera, Audio, TPM 2.0 & USB 3.0 Passthrough
 
 - **Zero-Copy Metal `120 Hz` Renderer (`MetalDisplayView`)**: Streams raw BGRA RFB framebuffers directly into an `MTLTexture` + `MTKView` with custom MSL bilinear/nearest sharp filtering (`preferredFramesPerSecond = 120`), eliminating SwiftUI `CGImage` main-thread churn.
+- **Native M-Series Mac FaceTime & Continuity Camera (`MacCameraUSBIPServer`)**: On-demand `AVFoundation` capture (`AVCaptureSession` -> Metal `CIContext` MJPEG) over a byte-exact USB/IP `v1.1.1` UVC `1.0/1.1` bridge paired with Microsoft WHLK-signed ARM64 USB/IP VHCI in `akron-guest-tools.iso` (`v2.1.0`), turning `MacBook Air Camera` / Continuity Camera into a native PnP webcam (`0` error codes) on any Apple Silicon Mac.
+- **Full-Duplex CoreAudio Speakers + Microphone (`hda-micro`) & Entropy (`virtio-rng-pci`)**: Exposes duplex speaker + microphone endpoints alongside full ARM64 VirtIO drivers (`viogpudo`, `NetKVM`, `vioscsi`, `vioserial`, `viofs`, `viorng`, `pvpanic`, `vioinput`, `Balloon`).
 - **Runtime 3D GPU Probe (`QEMUCapabilities`)**: Probes `/opt/homebrew/bin/qemu-system-aarch64` at startup and selects `virtio-gpu-rutabaga-pci` -> `virtio-gpu-gl-pci` -> `virtio-gpu-pci` (`max_hostmem=536870912`), or native Apple `VZVirtioGraphicsDeviceConfiguration` on AVF.
 - **TPM 2.0 (`swtpm`)**: Automatically launches `swtpm socket --tpm2 --tpmstate dir=.../tpm` and attaches `-device tpm-tis-device,tpmdev=tpm0,ppi=off` for Windows 11 24H2 & Windows Server 2025 compliance.
 - **Live USB 3.0 Passthrough (`USBDeviceManager`)**: Enumerates connected USB peripherals via `IOKit` / `system_profiler SPUSBDataType -json` and hot-attaches/detaches `-device usb-host,vendorid=...,productid=...` over QMP (`akronctl usb-list`).

@@ -67,6 +67,13 @@ public final class VMController: NSObject, ObservableObject {
             return
         }
 
+        if record.config.enableCamera {
+            Task.detached { _ = await MacCameraUSBIPServer.requestCameraPermissionIfNeeded() }
+        }
+        if record.config.enableAudioInput {
+            Task.detached { _ = await MacCameraUSBIPServer.requestMicrophonePermissionIfNeeded() }
+        }
+
         if record.config.resolvedHypervisorEngine == .qemuHVF {
             startQEMUHVF(bootOnceFromISO: bootOnceFromISO, enableHostAudio: enableHostAudio)
             return
@@ -595,6 +602,17 @@ public final class VMController: NSObject, ObservableObject {
         }
     }
 
+    public func switchHostCamera(uniqueID: String?) {
+        var cfg = record.config
+        cfg.preferredCameraUniqueID = uniqueID
+        cfg.enableCamera = true
+        try? store.saveConfig(cfg, in: record.bundleURL)
+        if let reloaded = try? store.reloadRecord(at: record.bundleURL) {
+            record = reloaded
+        }
+        qemuBackend?.switchHostCamera(uniqueID: uniqueID)
+    }
+
     @discardableResult
     public func prepareAndMountGuestTools(downloadManager: ImageDownloadManager) async throws -> URL {
         if record.config.osFamily.isLinux {
@@ -603,11 +621,12 @@ public final class VMController: NSObject, ObservableObject {
         do {
             let imagesDir = store.effectiveImagesDirectory
             let guestToolsISO = imagesDir.appendingPathComponent("akron-guest-tools.iso")
-            let existingSize = (try? FileManager.default.attributesOfItem(atPath: guestToolsISO.path)[.size] as? Int64) ?? 0
-            let hasV2Agent = FileManager.default.fileExists(atPath: guestToolsISO.path)
-                && ((try? Data(contentsOf: guestToolsISO).range(of: Data("DwmGetWindowAttribute".utf8))) != nil)
-                && ((try? Data(contentsOf: guestToolsISO).range(of: Data("2.0.0".utf8))) != nil)
-            if !FileManager.default.fileExists(atPath: guestToolsISO.path) || existingSize > 15_000_000 || !hasV2Agent {
+            let isoData = try? Data(contentsOf: guestToolsISO, options: .mappedIfSafe)
+            let hasCurrentAgent = FileManager.default.fileExists(atPath: guestToolsISO.path)
+                && (isoData?.range(of: Data("DwmGetWindowAttribute".utf8)) != nil)
+                && (isoData?.range(of: Data(CoherenceProtocol.currentGuestAgentVersion.utf8)) != nil)
+                && (isoData?.range(of: Data("USBip".utf8)) != nil)
+            if !hasCurrentAgent {
                 _ = try UnattendedProvisioner.fetchAndBuildWindows11ARM64GuestToolsISO(destinationISO: guestToolsISO)
             }
 

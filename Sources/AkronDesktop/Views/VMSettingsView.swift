@@ -22,6 +22,7 @@ struct VMSettingsView: View {
     @State private var newPFGuestPort: String = ""
     @State private var newPFProto: String = "tcp"
     @State private var connectedUSB: [HostUSBDevice] = USBDeviceManager.listConnectedDevices()
+    @State private var hostCameras: [HostCameraDevice] = MacCameraUSBIPServer.availableCameras()
     @State private var statusMessage: String?
 
     init(record: VMRecord) {
@@ -501,7 +502,26 @@ struct VMSettingsView: View {
                 }
             }
 
-            CarbonSectionCard("Audio & Peripherals") {
+            CarbonSectionCard("Audio, Camera & Peripherals") {
+                Toggle("Share Mac FaceTime / Continuity Camera with Guest", isOn: $draft.enableCamera)
+                if draft.enableCamera {
+                    HStack {
+                        Picker("Host Camera Source", selection: Binding(
+                            get: { draft.preferredCameraUniqueID ?? "" },
+                            set: { draft.preferredCameraUniqueID = $0.isEmpty ? nil : $0 }
+                        )) {
+                            Text("Auto (Built-in Mac Camera)").tag("")
+                            ForEach(hostCameras) { cam in
+                                Text(cam.localizedName).tag(cam.uniqueID)
+                            }
+                        }
+                        Button("Refresh") {
+                            hostCameras = MacCameraUSBIPServer.availableCameras()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                Divider().overlay(Color.white.opacity(0.08))
                 Toggle("Enable Audio Output (CoreAudio Speakers)", isOn: $draft.enableAudioOutput)
                 Toggle("Enable Audio Input (Microphone)", isOn: $draft.enableAudioInput)
                 Toggle("Enable USB 3.0 XHCI Controller", isOn: $draft.enableUSBController)

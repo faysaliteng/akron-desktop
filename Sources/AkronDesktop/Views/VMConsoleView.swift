@@ -463,6 +463,7 @@ struct VMConsoleView: View {
                         sharedFolderMenu
                         audioOutButton
                         audioInButton
+                        cameraMenu
                         displayMenu
                         snapshotAndCaptureMenu
                         telemetryPopoverButton
@@ -817,6 +818,61 @@ struct VMConsoleView: View {
                 showToast(updated.enableAudioInput ? "Microphone input enabled." : "Microphone input disabled.")
             }
         }
+    }
+
+    private var cameraMenu: some View {
+        let cameras = MacCameraUSBIPServer.availableCameras()
+        let enabled = controller.record.config.enableCamera
+        return Menu {
+            Text(enabled ? "Mac Camera Passthrough: Active" : "Mac Camera Passthrough: Off")
+            Divider()
+            Button {
+                controller.switchHostCamera(uniqueID: nil)
+                showToast("Camera switched to Auto (Built-in Mac Camera).")
+            } label: {
+                HStack {
+                    Text("Auto (Built-in Mac Camera)")
+                    if enabled && controller.record.config.preferredCameraUniqueID == nil {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+            ForEach(cameras) { cam in
+                Button {
+                    controller.switchHostCamera(uniqueID: cam.uniqueID)
+                    showToast("Camera switched to \(cam.localizedName).")
+                } label: {
+                    HStack {
+                        Text(cam.localizedName)
+                        if enabled && controller.record.config.preferredCameraUniqueID == cam.uniqueID {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("Request macOS Camera Permission") {
+                Task {
+                    let ok = await MacCameraUSBIPServer.requestCameraPermissionIfNeeded()
+                    showToast(ok ? "macOS Camera permission granted." : "Grant Camera permission in System Settings > Privacy.")
+                }
+            }
+            Button(enabled ? "Disable Camera (Next Boot)" : "Enable Camera (Next Boot)") {
+                var updated = controller.record.config
+                updated.enableCamera.toggle()
+                appState.updateConfig(updated, for: controller.record.bundleURL)
+                showToast(updated.enableCamera ? "Mac Camera sharing enabled." : "Mac Camera sharing disabled.")
+            }
+        } label: {
+            HeaderStripIconLabel(
+                systemImage: enabled ? "video.fill" : "video.slash",
+                dotColor: enabled ? AkronBrand.emeraldBright : nil
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 26, height: 22)
+        .help("Mac FaceTime & Continuity Camera Passthrough")
     }
 
     private var displayMenu: some View {
