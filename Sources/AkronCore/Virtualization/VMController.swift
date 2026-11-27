@@ -1,0 +1,924 @@
+import AppKit
+import Darwin
+import Foundation
+@preconcurrency import Virtualization
+
+private struct UnsafeSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+/// Manages the lifecycle of a live `VZVirtualMachine` or `QEMUHVFBackend` instance,
+/// including suspend/resume, ISO hot-swap, thumbnail capture, and live CPU/RAM telemetry.
+@MainActor
+public final class VMController: NSObject, ObservableObject {
+    @Published public private(set) var record: VMRecord
+    @Published public private(set) var runtimeState: VMRuntimeState
+    @Published public private(set) var virtualMachine: VZVirtualMachine?
+    @Published public private(set) var qemuBackend: QEMUHVFBackend?
+    @Published public private(set) var attachedRuntimeISOs: [URL] = []
+    @Published public private(set) var runtimeAttachedUSB: [USBPassthroughFilter] = []
+    @Published public var detectedGuestToolsVersion: String?
+    @Published public private(set) var cpuUsagePercent: Double = 0
+    @Published public private(set) var cpuHistory: [Double] = Array(repeating: 0, count: 30)
+    @Published public private(set) var memoryResidentMB: Int = 0
+    @Published public private(set) var thumbnailImage: NSImage?
+    @Published public var isRuntimeAudioOutputMuted: Bool = false
+    @Published public var isRuntimeAudioInputMuted: Bool = false
+    @Published public var lastErrorMessage: String?
+
+    public weak var attachedAVFView: NSView?
+
+    private let store: VMBundleStore
+    private let vmQueue: DispatchQueue
+    private var hotpluggedDevices: [URL: AnyObject] = [:]
+    private var telemetryTask: Task<Void, Never>?
+    private var prevCPUTimeNS: UInt64 = 0
+    private var prevCPUSampleDate: Date?
+
+    public init(record: VMRecord, store: VMBundleStore) {
+        self.record = record
+        self.store = store
+        self.runtimeState = record.hasSavedState ? .suspended : .stopped
+        self.vmQueue = DispatchQueue(label: "com.akron.vm.\(record.id.uuidString)", qos: .userInteractive)
+        self.thumbnailImage = Self.loadThumbnail(in: record.bundleURL)
+        super.init()
+    }
+
+    public func refreshRecord(_ updated: VMRecord) {
+        self.record = updated
+        self.thumbnailImage = Self.loadThumbnail(in: updated.bundleURL)
+        if !runtimeState.isActive {
+            self.runtimeState = updated.hasSavedState ? .suspended : .stopped
+        }
+    }
+
+    // MARK: - Lifecycle
+
+    public func start(bootOnceFromISO: Bool = false, enableHostAudio: Bool = true) {
+        guard !runtimeState.isActive else { return }
+        lastErrorMessage = nil
+
+        do {
+            let latest = try store.reloadRecord(at: record.bundleURL)
+            record = latest
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            runtimeState = .error(error.localizedDescription)
+            return
+        }
+
+        if record.config.resolvedHypervisorEngine == .qemuHVF {
+            startQEMUHVF(bootOnceFromISO: bootOnceFromISO, enableHostAudio: enableHostAudio)
+            return
+        }
+
+        let stateURL = VMBundleStore.savedStateURL(in: record.bundleURL)
+        let shouldRestore = FileManager.default.fileExists(atPath: stateURL.path)
+
+        do {
+            let vzConfig = try VMConfigurationBuilder.build(config: record.config, bundleURL: record.bundleURL)
+            let vm = VZVirtualMachine(configuration: vzConfig, queue: vmQueue)
+            vm.delegate = self
+            self.virtualMachine = vm
+            self.attachedRuntimeISOs = []
+            self.hotpluggedDevices = [:]
+
+            if shouldRestore {
+                do {
+                    try vzConfig.validateSaveRestoreSupport()
+                    runtimeState = .restoring
+                    restoreSavedVM(vm, from: stateURL)
+                    return
+                } catch {
+                    store.clearSavedState(in: record.bundleURL)
+                }
+            }
+
+            runtimeState = .starting
+            let vmBox = UnsafeSendableBox(value: vm)
+            vmQueue.async { [weak self] in
+                vmBox.value.start { result in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        switch result {
+                        case .success:
+                            self.runtimeState = .running
+                            self.markStartedTimestamp()
+                            self.startTelemetryLoop()
+                        case .failure(let error):
+                            self.lastErrorMessage = error.localizedDescription
+                            self.runtimeState = .error(error.localizedDescription)
+                            self.virtualMachine = nil
+                        }
+                    }
+                }
+            }
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            runtimeState = .error(error.localizedDescription)
+            virtualMachine = nil
+        }
+    }
+
+    public func bootOnceFromISO() {
+        start(bootOnceFromISO: true, enableHostAudio: true)
+    }
+
+    private func startQEMUHVF(bootOnceFromISO: Bool, enableHostAudio: Bool) {
+        let tpmDir = VMBundleStore.tpmDirectoryURL(in: record.bundleURL)
+        if record.config.enableTPM2 && QEMUHVFBackend.isSwtpmInstalled && !FileManager.default.fileExists(atPath: tpmDir.path) {
+            // Clear legacy pre-TPM suspend state so TPM 2.0 activates cleanly on boot
+            try? FileManager.default.removeItem(at: VMBundleStore.qemuSavedStateURL(in: record.bundleURL))
+        }
+        let qemuMigURL = VMBundleStore.qemuSavedStateURL(in: record.bundleURL)
+        let hasSavedMig = !bootOnceFromISO && FileManager.default.fileExists(atPath: qemuMigURL.path)
+        if !hasSavedMig {
+            store.clearSavedState(in: record.bundleURL)
+        } else {
+            try? FileManager.default.removeItem(at: VMBundleStore.savedStateURL(in: record.bundleURL))
+        }
+
+        let backend = QEMUHVFBackend(config: record.config, bundleURL: record.bundleURL)
+        backend.onRunning = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.qemuBackend === backend else { return }
+                self.runtimeState = .running
+                self.markStartedTimestamp()
+                if let reloaded = try? self.store.reloadRecord(at: self.record.bundleURL) {
+                    self.record = reloaded
+                }
+                self.startTelemetryLoop()
+            }
+        }
+        backend.onTerminated = { [weak self] status, stderrText in
+            Task { @MainActor in
+                guard let self, self.qemuBackend === backend else { return }
+                self.stopTelemetryLoop()
+                self.qemuBackend = nil
+                self.attachedRuntimeISOs = []
+                self.hotpluggedDevices = [:]
+                if let reloaded = try? self.store.reloadRecord(at: self.record.bundleURL) {
+                    self.record = reloaded
+                }
+                if self.runtimeState == .saving {
+                    return
+                }
+                if status != 0 {
+                    let msg = stderrText.isEmpty ? "QEMU HVF exited with status \(status)." : stderrText
+                    self.lastErrorMessage = msg
+                    self.runtimeState = .error(msg)
+                } else {
+                    self.runtimeState = self.record.hasSavedState ? .suspended : .stopped
+                }
+            }
+        }
+
+        do {
+            self.qemuBackend = backend
+            self.virtualMachine = nil
+            self.attachedRuntimeISOs = []
+            self.runtimeAttachedUSB = record.config.usbPassthroughDevices
+            self.hotpluggedDevices = [:]
+            self.runtimeState = hasSavedMig ? .restoring : .starting
+            try backend.start(
+                bootOnceFromISO: bootOnceFromISO,
+                incomingMigrationURL: hasSavedMig ? qemuMigURL : nil,
+                enableHostAudio: enableHostAudio
+            )
+        } catch {
+            self.qemuBackend = nil
+            self.lastErrorMessage = error.localizedDescription
+            self.runtimeState = .error(error.localizedDescription)
+        }
+    }
+
+    private func restoreSavedVM(_ vm: VZVirtualMachine, from stateURL: URL) {
+        let vmBox = UnsafeSendableBox(value: vm)
+        vmQueue.async { [weak self] in
+            vmBox.value.restoreMachineStateFrom(url: stateURL) { error in
+                if let error {
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.lastErrorMessage = "Failed to restore suspended state: \(error.localizedDescription)"
+                        self.store.clearSavedState(in: self.record.bundleURL)
+                        self.runtimeState = .stopped
+                        self.virtualMachine = nil
+                    }
+                    return
+                }
+
+                vmBox.value.resume { resumeResult in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        switch resumeResult {
+                        case .success:
+                            self.store.clearSavedState(in: self.record.bundleURL)
+                            self.runtimeState = .running
+                            self.markStartedTimestamp()
+                            self.startTelemetryLoop()
+                        case .failure(let resumeError):
+                            self.lastErrorMessage = resumeError.localizedDescription
+                            self.runtimeState = .error(resumeError.localizedDescription)
+                            self.virtualMachine = nil
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public func pause() {
+        if let backend = qemuBackend, runtimeState == .running {
+            try? captureThumbnailFromQEMU()
+            do {
+                try backend.pause()
+                runtimeState = .paused
+            } catch {
+                lastErrorMessage = error.localizedDescription
+            }
+            return
+        }
+        guard let vm = virtualMachine, runtimeState == .running else { return }
+        saveAVFThumbnailIfAvailable()
+        runtimeState = .pausing
+        let vmBox = UnsafeSendableBox(value: vm)
+        vmQueue.async { [weak self] in
+            vmBox.value.pause { result in
+                Task { @MainActor in
+                    guard let self else { return }
+                    switch result {
+                    case .success:
+                        self.runtimeState = .paused
+                    case .failure(let error):
+                        self.lastErrorMessage = error.localizedDescription
+                        self.runtimeState = .running
+                    }
+                }
+            }
+        }
+    }
+
+    public func resume() {
+        if let backend = qemuBackend, runtimeState == .paused {
+            do {
+                try backend.resume()
+                runtimeState = .running
+            } catch {
+                lastErrorMessage = error.localizedDescription
+            }
+            return
+        }
+        guard let vm = virtualMachine, runtimeState == .paused else { return }
+        runtimeState = .restoring
+        let vmBox = UnsafeSendableBox(value: vm)
+        vmQueue.async { [weak self] in
+            vmBox.value.resume { result in
+                Task { @MainActor in
+                    guard let self else { return }
+                    switch result {
+                    case .success:
+                        self.runtimeState = .running
+                    case .failure(let error):
+                        self.lastErrorMessage = error.localizedDescription
+                        self.runtimeState = .paused
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pauses the VM, saves memory + device state (`state.qemumig` or `state.vzsave`), and stops the process.
+    public func suspend() {
+        if let backend = qemuBackend, runtimeState == .running || runtimeState == .paused {
+            try? captureThumbnailFromQEMU()
+            runtimeState = .saving
+            stopTelemetryLoop()
+            let stateURL = VMBundleStore.qemuSavedStateURL(in: record.bundleURL)
+            let bundleURL = record.bundleURL
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                do {
+                    try backend.suspend(to: stateURL)
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.qemuBackend = nil
+                        self.attachedRuntimeISOs = []
+                        self.hotpluggedDevices = [:]
+                        if let reloaded = try? self.store.reloadRecord(at: bundleURL) {
+                            self.record = reloaded
+                        }
+                        self.runtimeState = .suspended
+                    }
+                } catch {
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.lastErrorMessage = error.localizedDescription
+                        self.runtimeState = .running
+                        self.startTelemetryLoop()
+                    }
+                }
+            }
+            return
+        }
+
+        guard let vm = virtualMachine, runtimeState == .running || runtimeState == .paused else { return }
+        lastErrorMessage = nil
+        saveAVFThumbnailIfAvailable()
+
+        do {
+            let vzConfig = try VMConfigurationBuilder.build(config: record.config, bundleURL: record.bundleURL)
+            try vzConfig.validateSaveRestoreSupport()
+        } catch {
+            lastErrorMessage = "Suspend unavailable for this configuration: \(error.localizedDescription)"
+            return
+        }
+
+        let wasRunning = (runtimeState == .running)
+        runtimeState = .saving
+        stopTelemetryLoop()
+        let stateURL = VMBundleStore.savedStateURL(in: record.bundleURL)
+        let vmBox = UnsafeSendableBox(value: vm)
+
+        let performSave: @Sendable () -> Void = { [weak self] in
+            vmBox.value.saveMachineStateTo(url: stateURL) { saveError in
+                if let saveError {
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.lastErrorMessage = "Failed to save VM state: \(saveError.localizedDescription)"
+                        self.runtimeState = .paused
+                    }
+                    return
+                }
+
+                vmBox.value.stop { _ in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.virtualMachine = nil
+                        self.attachedRuntimeISOs = []
+                        self.hotpluggedDevices = [:]
+                        if let reloaded = try? self.store.reloadRecord(at: self.record.bundleURL) {
+                            self.record = reloaded
+                        }
+                        self.runtimeState = .suspended
+                    }
+                }
+            }
+        }
+
+        vmQueue.async { [weak self] in
+            if wasRunning {
+                vmBox.value.pause { result in
+                    switch result {
+                    case .success:
+                        performSave()
+                    case .failure(let err):
+                        Task { @MainActor in
+                            self?.lastErrorMessage = err.localizedDescription
+                            self?.runtimeState = .running
+                        }
+                    }
+                }
+            } else {
+                performSave()
+            }
+        }
+    }
+
+    public func requestGracefulStop() {
+        if let backend = qemuBackend, runtimeState == .running || runtimeState == .paused {
+            try? captureThumbnailFromQEMU()
+            runtimeState = .stopping
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                do {
+                    try backend.requestGracefulStop()
+                } catch {
+                    Task { @MainActor in
+                        self?.lastErrorMessage = error.localizedDescription
+                        self?.runtimeState = .running
+                    }
+                }
+            }
+            return
+        }
+        guard let vm = virtualMachine, runtimeState == .running || runtimeState == .paused else { return }
+        saveAVFThumbnailIfAvailable()
+        runtimeState = .stopping
+        let vmBox = UnsafeSendableBox(value: vm)
+        vmQueue.async { [weak self] in
+            do {
+                try vmBox.value.requestStop()
+            } catch {
+                Task { @MainActor in
+                    self?.lastErrorMessage = error.localizedDescription
+                    self?.runtimeState = .running
+                }
+            }
+        }
+    }
+
+    public func forceStop() {
+        stopTelemetryLoop()
+        if let backend = qemuBackend {
+            try? captureThumbnailFromQEMU()
+            runtimeState = .stopping
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                backend.forceStop()
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.qemuBackend = nil
+                    self.attachedRuntimeISOs = []
+                    self.hotpluggedDevices = [:]
+                    self.store.clearSavedState(in: self.record.bundleURL)
+                    if let reloaded = try? self.store.reloadRecord(at: self.record.bundleURL) {
+                        self.record = reloaded
+                    }
+                    self.runtimeState = .stopped
+                }
+            }
+            return
+        }
+        guard let vm = virtualMachine else {
+            store.clearSavedState(in: record.bundleURL)
+            if let reloaded = try? store.reloadRecord(at: record.bundleURL) {
+                record = reloaded
+            }
+            runtimeState = .stopped
+            return
+        }
+        saveAVFThumbnailIfAvailable()
+        runtimeState = .stopping
+        let vmBox = UnsafeSendableBox(value: vm)
+        vmQueue.async { [weak self] in
+            vmBox.value.stop { error in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let error {
+                        self.lastErrorMessage = error.localizedDescription
+                    }
+                    self.virtualMachine = nil
+                    self.attachedRuntimeISOs = []
+                    self.hotpluggedDevices = [:]
+                    self.store.clearSavedState(in: self.record.bundleURL)
+                    if let reloaded = try? self.store.reloadRecord(at: self.record.bundleURL) {
+                        self.record = reloaded
+                    }
+                    self.runtimeState = .stopped
+                }
+            }
+        }
+    }
+
+    public func resetEFINVRAM() throws {
+        guard !runtimeState.isActive else {
+            throw VMBundleError.invalidBundle("Stop the virtual machine before resetting UEFI NVRAM.")
+        }
+        store.clearEFINVRAM(in: record.bundleURL)
+        store.clearSavedState(in: record.bundleURL)
+        record = try store.reloadRecord(at: record.bundleURL)
+    }
+
+    public func stopAndWait(timeoutSeconds: Double = 6.0) async {
+        guard runtimeState.isActive else { return }
+        forceStop()
+        let deadline = Date().addingTimeInterval(max(1.0, timeoutSeconds))
+        while runtimeState.isActive && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+    }
+
+    public func toggleRuntimeAudioOutput() {
+        isRuntimeAudioOutputMuted.toggle()
+    }
+
+    public func toggleRuntimeAudioInput() {
+        isRuntimeAudioInputMuted.toggle()
+    }
+
+    // MARK: - Display Screenshots, Thumbnails & Guest Keys
+
+    public func captureScreenshot(to url: URL) throws {
+        if let backend = qemuBackend {
+            try backend.captureScreenshot(to: url)
+            return
+        }
+        if virtualMachine != nil, let pngData = captureAVFViewPNGData() {
+            try pngData.write(to: url, options: .atomic)
+            saveAVFThumbnailIfAvailable()
+            return
+        }
+        throw QEMUHVFError.qmpError("Screenshots require an active VM console session.")
+    }
+
+    public func captureAVFViewPNGData() -> Data? {
+        guard let view = attachedAVFView else { return nil }
+        let bounds = view.bounds
+        guard bounds.width > 16, bounds.height > 16,
+              let rep = view.bitmapImageRepForCachingDisplay(in: bounds) else {
+            return nil
+        }
+        view.cacheDisplay(in: bounds, to: rep)
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    public func saveAVFThumbnailIfAvailable() {
+        guard let pngData = captureAVFViewPNGData() else { return }
+        let thumbURL = VMBundleStore.thumbnailURL(in: record.bundleURL)
+        try? pngData.write(to: thumbURL, options: .atomic)
+        thumbnailImage = NSImage(data: pngData)
+    }
+
+    public func captureThumbnailFromQEMU() throws {
+        guard let backend = qemuBackend else { return }
+        let thumbURL = VMBundleStore.thumbnailURL(in: record.bundleURL)
+        try backend.captureScreenshot(to: thumbURL)
+        thumbnailImage = NSImage(contentsOf: thumbURL)
+    }
+
+    public func saveThumbnail(from cgImage: CGImage) {
+        let thumbURL = VMBundleStore.thumbnailURL(in: record.bundleURL)
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        guard let png = rep.representation(using: .png, properties: [:]) else { return }
+        try? png.write(to: thumbURL, options: .atomic)
+        thumbnailImage = NSImage(data: png)
+    }
+
+    public func sendSpaceKeyToGuest() { try? qemuBackend?.sendKeyCombo(["spc"]) }
+    public func sendCtrlAltDel() { try? qemuBackend?.sendKeyCombo(["ctrl", "alt", "delete"]) }
+    public func sendWindowsKey() { try? qemuBackend?.sendKeyCombo(["meta_l"]) }
+    public func sendWinCombo(_ key: String) { try? qemuBackend?.sendKeyCombo(["meta_l", key]) }
+    public func sendAltTab() { try? qemuBackend?.sendKeyCombo(["alt", "tab"]) }
+    public func sendAltF4() { try? qemuBackend?.sendKeyCombo(["alt", "f4"]) }
+    public func sendTaskManager() { try? qemuBackend?.sendKeyCombo(["ctrl", "shift", "esc"]) }
+
+    public func restartGuest() {
+        if let backend = qemuBackend, runtimeState == .running {
+            try? backend.resetSystem()
+        } else if virtualMachine != nil {
+            Task { @MainActor in
+                await self.stopAndWait(timeoutSeconds: 6.0)
+                self.start()
+            }
+        }
+    }
+
+    @discardableResult
+    public func takeLiveSnapshot(name: String, notes: String = "") throws -> VMRecord {
+        if let backend = qemuBackend, runtimeState == .running {
+            try? backend.pause()
+            defer { try? backend.resume() }
+            let updated = try store.createSnapshot(bundleURL: record.bundleURL, name: name, notes: notes)
+            record = updated
+            return updated
+        }
+        let updated = try store.createSnapshot(bundleURL: record.bundleURL, name: name, notes: notes)
+        record = updated
+        return updated
+    }
+
+    // MARK: - Live Guest Tools, High-FPS RDP & USB 3.0 Passthrough
+
+    public func toggleRuntimeUSBDevice(_ device: HostUSBDevice) {
+        let filter = device.asFilter()
+        guard let backend = qemuBackend, runtimeState == .running else {
+            lastErrorMessage = "Start the QEMU HVF VM to hot-attach/detach physical USB devices."
+            return
+        }
+        do {
+            if let existing = runtimeAttachedUSB.first(where: { $0.vendorID == filter.vendorID && $0.productID == filter.productID }) {
+                try backend.detachUSBHostDevice(existing)
+                runtimeAttachedUSB.removeAll { $0.vendorID == filter.vendorID && $0.productID == filter.productID }
+            } else {
+                try backend.attachUSBHostDevice(filter)
+                runtimeAttachedUSB.append(filter)
+            }
+        } catch {
+            lastErrorMessage = "USB passthrough error: \(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    public func prepareAndMountGuestTools(downloadManager: ImageDownloadManager) async throws -> URL {
+        if record.config.osFamily.isLinux {
+            return try await prepareAndMountLinuxGuestTools()
+        }
+        do {
+            let imagesDir = store.effectiveImagesDirectory
+            let guestToolsISO = imagesDir.appendingPathComponent("akron-guest-tools.iso")
+            let existingSize = (try? FileManager.default.attributesOfItem(atPath: guestToolsISO.path)[.size] as? Int64) ?? 0
+            let hasV2Agent = FileManager.default.fileExists(atPath: guestToolsISO.path)
+                && ((try? Data(contentsOf: guestToolsISO).range(of: Data("DwmGetWindowAttribute".utf8))) != nil)
+                && ((try? Data(contentsOf: guestToolsISO).range(of: Data("2.0.0".utf8))) != nil)
+            if !FileManager.default.fileExists(atPath: guestToolsISO.path) || existingSize > 15_000_000 || !hasV2Agent {
+                _ = try UnattendedProvisioner.fetchAndBuildWindows11ARM64GuestToolsISO(destinationISO: guestToolsISO)
+            }
+
+            if runtimeState == .running && qemuBackend != nil {
+                attachUSBISO(url: guestToolsISO)
+            } else {
+                var cfg = record.config
+                cfg.additionalISOPath = guestToolsISO.path
+                try store.saveConfig(cfg, in: record.bundleURL)
+                record = try store.reloadRecord(at: record.bundleURL)
+            }
+            return guestToolsISO
+        } catch {
+            let msg = "Failed preparing Guest Tools: \(error.localizedDescription)"
+            lastErrorMessage = msg
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func prepareAndMountLinuxGuestTools() async throws -> URL {
+        let imagesDir = store.effectiveImagesDirectory
+        let linuxISO = imagesDir.appendingPathComponent("akron-linux-guest-tools.iso")
+        if !FileManager.default.fileExists(atPath: linuxISO.path) {
+            _ = try UnattendedProvisioner.generateLinuxGuestToolsISO(destinationISO: linuxISO)
+        }
+        if runtimeState == .running {
+            attachUSBISO(url: linuxISO)
+        } else {
+            var cfg = record.config
+            cfg.additionalISOPath = linuxISO.path
+            try store.saveConfig(cfg, in: record.bundleURL)
+            record = try store.reloadRecord(at: record.bundleURL)
+        }
+        return linuxISO
+    }
+
+    @discardableResult
+    public func launchHighFPSRDPSession() throws -> URL {
+        let rdpRule = record.config.portForwards.first(where: { $0.guestPort == 3389 })
+        let hostPort = rdpRule?.hostPort ?? 33890
+        let rdpURL = record.bundleURL.appendingPathComponent("AkronHighFPS.rdp")
+        let username = record.config.unattended.username.isEmpty ? "akron" : record.config.unattended.username
+        try UnattendedProvisioner.generateHighFPSRDPFile(host: "127.0.0.1", port: hostPort, username: username, destinationURL: rdpURL)
+        return rdpURL
+    }
+
+    // MARK: - macOS Guest IPSW Installer
+
+    #if arch(arm64)
+    public func installMacOS(ipswURL: URL) async throws {
+        guard !runtimeState.isActive else { return }
+        lastErrorMessage = nil
+        runtimeState = .installing(0.02, "Loading macOS restore image...")
+
+        let restoreImage = try await VZMacOSRestoreImage.image(from: ipswURL)
+        guard let requirements = restoreImage.mostFeaturefulSupportedConfiguration else {
+            let msg = "The downloaded macOS IPSW is not supported on this Mac."
+            runtimeState = .error(msg)
+            lastErrorMessage = msg
+            throw VMBuilderError.macOSGuestNotProvisioned(msg)
+        }
+
+        let bundleURL = record.bundleURL
+        let hwURL = VMBundleStore.macHardwareModelURL(in: bundleURL)
+        let idURL = VMBundleStore.macMachineIDURL(in: bundleURL)
+        let auxURL = VMBundleStore.macAuxiliaryStorageURL(in: bundleURL)
+
+        try requirements.hardwareModel.dataRepresentation.write(to: hwURL, options: .atomic)
+        let machineID = VZMacMachineIdentifier()
+        try machineID.dataRepresentation.write(to: idURL, options: .atomic)
+        if FileManager.default.fileExists(atPath: auxURL.path) {
+            try FileManager.default.removeItem(at: auxURL)
+        }
+        _ = try VZMacAuxiliaryStorage(
+            creatingStorageAt: auxURL,
+            hardwareModel: requirements.hardwareModel,
+            options: [.allowOverwrite]
+        )
+
+        var updatedConfig = record.config
+        updatedConfig.cpuCount = max(updatedConfig.cpuCount, requirements.minimumSupportedCPUCount)
+        let minMB = max(4096, Int(requirements.minimumSupportedMemorySize / (1024 * 1024)))
+        if updatedConfig.memoryMB < minMB {
+            updatedConfig.memoryMB = minMB
+        }
+        try store.saveConfig(updatedConfig, in: bundleURL)
+        record = try store.reloadRecord(at: bundleURL)
+
+        let vzConfig = try VMConfigurationBuilder.build(config: record.config, bundleURL: bundleURL)
+        let vm = VZVirtualMachine(configuration: vzConfig, queue: vmQueue)
+        vm.delegate = self
+        self.virtualMachine = vm
+
+        let vmBox = UnsafeSendableBox(value: vm)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            vmQueue.async { [weak self] in
+                let installer = VZMacOSInstaller(virtualMachine: vmBox.value, restoringFromImageAt: ipswURL)
+                let obs = installer.progress.observe(\.fractionCompleted, options: [.new]) { progress, _ in
+                    let frac = progress.fractionCompleted
+                    Task { @MainActor [weak self] in
+                        self?.runtimeState = .installing(frac, String(format: "Installing macOS (%.0f%%)...", frac * 100))
+                    }
+                }
+                installer.install { result in
+                    obs.invalidate()
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        switch result {
+                        case .success:
+                            self.runtimeState = .running
+                            self.markStartedTimestamp()
+                            self.startTelemetryLoop()
+                            continuation.resume()
+                        case .failure(let err):
+                            self.lastErrorMessage = err.localizedDescription
+                            self.runtimeState = .error(err.localizedDescription)
+                            self.virtualMachine = nil
+                            continuation.resume(throwing: err)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #endif
+
+    // MARK: - Live CD/USB ISO Hot-Plug (QEMU & AVF)
+
+    public func attachUSBISO(url: URL) {
+        if let backend = qemuBackend {
+            do {
+                try backend.mountISO(url: url)
+                if !attachedRuntimeISOs.contains(url) {
+                    attachedRuntimeISOs.append(url)
+                }
+            } catch {
+                lastErrorMessage = "CD mount failed: \(error.localizedDescription)"
+            }
+            return
+        }
+
+        guard #available(macOS 15.0, *) else {
+            lastErrorMessage = "Live USB ISO hot-plugging requires macOS 15 or newer. Attach the ISO in Settings while stopped."
+            return
+        }
+        guard let vm = virtualMachine else { return }
+        do {
+            let attachment = try VZDiskImageStorageDeviceAttachment(url: url, readOnly: true)
+            let devConfig = VZUSBMassStorageDeviceConfiguration(attachment: attachment)
+            let usbDevice = VZUSBMassStorageDevice(configuration: devConfig)
+
+            let vmBox = UnsafeSendableBox(value: vm)
+            let devBox = UnsafeSendableBox(value: usbDevice)
+            vmQueue.async { [weak self] in
+                guard let controller = vmBox.value.usbControllers.first else {
+                    Task { @MainActor in
+                        self?.lastErrorMessage = "No USB XHCI controller is present on this VM."
+                    }
+                    return
+                }
+                controller.attach(device: devBox.value) { error in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        if let error {
+                            self.lastErrorMessage = "USB attach failed: \(error.localizedDescription)"
+                        } else {
+                            self.hotpluggedDevices[url] = devBox.value
+                            if !self.attachedRuntimeISOs.contains(url) {
+                                self.attachedRuntimeISOs.append(url)
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func detachUSBISO(url: URL) {
+        if let backend = qemuBackend {
+            do {
+                try backend.ejectISO()
+                attachedRuntimeISOs.removeAll { $0 == url }
+            } catch {
+                lastErrorMessage = "CD eject failed: \(error.localizedDescription)"
+            }
+            return
+        }
+
+        guard #available(macOS 15.0, *) else { return }
+        guard let vm = virtualMachine,
+              let usbDevice = hotpluggedDevices[url] as? VZUSBMassStorageDevice else { return }
+        let vmBox = UnsafeSendableBox(value: vm)
+        let devBox = UnsafeSendableBox(value: usbDevice)
+        vmQueue.async { [weak self] in
+            guard let controller = vmBox.value.usbControllers.first else { return }
+            controller.detach(device: devBox.value) { error in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let error {
+                        self.lastErrorMessage = "USB detach failed: \(error.localizedDescription)"
+                    } else {
+                        self.hotpluggedDevices.removeValue(forKey: url)
+                        self.attachedRuntimeISOs.removeAll { $0 == url }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Telemetry & Helpers
+
+    private func startTelemetryLoop() {
+        stopTelemetryLoop()
+        prevCPUTimeNS = 0
+        prevCPUSampleDate = nil
+
+        telemetryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.runtimeState == .running || self.runtimeState == .paused else {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    continue
+                }
+                self.sampleProcessTelemetry()
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+        }
+    }
+
+    private func stopTelemetryLoop() {
+        telemetryTask?.cancel()
+        telemetryTask = nil
+        cpuUsagePercent = 0
+        cpuHistory = Array(repeating: 0, count: 30)
+        memoryResidentMB = 0
+        prevCPUTimeNS = 0
+        prevCPUSampleDate = nil
+    }
+
+    private func sampleProcessTelemetry() {
+        let targetPID: Int32
+        if let pid = qemuBackend?.qemuProcessID {
+            targetPID = pid
+        } else if virtualMachine != nil {
+            targetPID = getpid()
+        } else {
+            memoryResidentMB = record.config.memoryMB
+            return
+        }
+        var info = proc_taskinfo()
+        let size = Int32(MemoryLayout<proc_taskinfo>.size)
+        let ret = proc_pidinfo(targetPID, PROC_PIDTASKINFO, 0, &info, size)
+        guard ret == size else { return }
+
+        memoryResidentMB = qemuBackend != nil
+            ? Int(info.pti_resident_size / (1024 * 1024))
+            : min(record.config.memoryMB, max(256, Int(info.pti_resident_size / (1024 * 1024))))
+        let totalNS = info.pti_total_user &+ info.pti_total_system
+        let now = Date()
+        if let prevDate = prevCPUSampleDate, totalNS >= prevCPUTimeNS {
+            let wallNS = now.timeIntervalSince(prevDate) * 1_000_000_000.0
+            if wallNS > 0 {
+                let pct = (Double(totalNS - prevCPUTimeNS) / wallNS) * 100.0
+                cpuUsagePercent = min(Double(record.config.cpuCount * 100), max(0, pct))
+                cpuHistory.append(cpuUsagePercent)
+                if cpuHistory.count > 30 {
+                    cpuHistory.removeFirst(cpuHistory.count - 30)
+                }
+            }
+        }
+        prevCPUTimeNS = totalNS
+        prevCPUSampleDate = now
+    }
+
+    private static func loadThumbnail(in bundleURL: URL) -> NSImage? {
+        let url = VMBundleStore.thumbnailURL(in: bundleURL)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return NSImage(contentsOf: url)
+    }
+
+    private func markStartedTimestamp() {
+        record.config.lastStartedAt = Date()
+        try? store.saveConfig(record.config, in: record.bundleURL)
+    }
+}
+
+extension VMController: VZVirtualMachineDelegate {
+    nonisolated public func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        Task { @MainActor in
+            self.stopTelemetryLoop()
+            self.virtualMachine = nil
+            self.attachedRuntimeISOs = []
+            self.hotpluggedDevices = [:]
+            self.store.clearSavedState(in: self.record.bundleURL)
+            if let reloaded = try? self.store.reloadRecord(at: self.record.bundleURL) {
+                self.record = reloaded
+            }
+            self.runtimeState = .stopped
+        }
+    }
+
+    nonisolated public func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+        Task { @MainActor in
+            self.stopTelemetryLoop()
+            self.virtualMachine = nil
+            self.attachedRuntimeISOs = []
+            self.hotpluggedDevices = [:]
+            self.lastErrorMessage = error.localizedDescription
+            self.runtimeState = .error(error.localizedDescription)
+        }
+    }
+}

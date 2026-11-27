@@ -1,0 +1,36 @@
+# SwiftPM & Xcode build outputs
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj
+
+# Local release & DMG distribution artifacts (attached to GitHub Releases)
+dist/
+*.dmg
+*.zip
+*.app
+
+# Local VM images, bundles, and end-to-end test artifacts
+.e2e-store/
+*.iso
+*.img
+*.raw
+*.qcow2
+*.vmdk
+*.vhdx
+*.vhd
+*.vdi
+*.hdd
+*.hds
+*.pvm
+*.akronvm
+*.macvm
+*.utm
+*.ipsw
+*.vzsave
+*.qemumig
+
+# macOS metadata & logs
+.DS_Store
+*.log
+*.swp
