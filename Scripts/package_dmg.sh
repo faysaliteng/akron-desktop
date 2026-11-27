@@ -36,6 +36,12 @@ hdiutil create \
     -format UDZO \
     "$DMG_PATH"
 
+if [[ -d "/Applications/Akron Desktop.app" ]]; then
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$APP_DIR" >/dev/null 2>&1 || true
+    rm -rf "$APP_DIR"
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Akron Desktop.app" >/dev/null 2>&1 || true
+fi
+
 echo "==> Computing SHA-256 checksums and appcast.xml..."
 (
     cd "$DIST_DIR"
@@ -61,9 +67,10 @@ cat > "$APPCAST_PATH" <<XML
         <h3>Akron Desktop v${VERSION}</h3>
         <ul>
           <li>Apple Metal 120 Hz Display Engine &amp; 3D GPU support</li>
+          <li>Native M-Series Mac FaceTime &amp; Continuity Camera sharing (USB/IP UVC 1.1) + Duplex Mic</li>
           <li>Hardware TPM 2.0 (swtpm) &amp; Live Physical USB 3.0 Passthrough</li>
           <li>Built-in MCP Server (akronctl mcp-serve) with 13 VM &amp; GUI automation tools</li>
-          <li>Akron Coherence Mode (Ctrl+Cmd+C) &amp; Unified Emerald Carbon-Fiber UI</li>
+          <li>Akron Coherence Mode (Ctrl+Cmd+C) &amp; Guest Tools v2.1.0</li>
         </ul>
       ]]></description>
       <enclosure url="https://github.com/akronlogic/akron-desktop/releases/download/v${VERSION}/Akron-Desktop-v${VERSION}-macOS-arm64.zip"

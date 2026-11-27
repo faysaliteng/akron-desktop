@@ -201,6 +201,7 @@ HOME=/tmp/akron-swift-home TMPDIR=/tmp/akron-swift-tmp CLANG_MODULE_CACHE_PATH=/
 echo "==> Assembling $APP_DIR..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+touch "$DIST_DIR/.metadata_never_index"
 
 cp "$GUI_BIN" "$MACOS_DIR/AkronDesktop"
 cp "$CLI_BIN" "$MACOS_DIR/akronctl"
