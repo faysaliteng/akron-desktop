@@ -31,6 +31,7 @@ public final class VMController: NSObject, ObservableObject {
 
     private let store: VMBundleStore
     private let vmQueue: DispatchQueue
+    private let inputFallbackQueue = DispatchQueue(label: "com.akron.vm.inputfallback", qos: .userInteractive)
     private var hotpluggedDevices: [URL: AnyObject] = [:]
     private var telemetryTask: Task<Void, Never>?
     private var gracefulStopWatchdogTask: Task<Void, Never>?
@@ -681,6 +682,27 @@ public final class VMController: NSObject, ObservableObject {
     public func sendAltTab() { try? qemuBackend?.sendKeyCombo(["alt", "tab"]) }
     public func sendAltF4() { try? qemuBackend?.sendKeyCombo(["alt", "f4"]) }
     public func sendTaskManager() { try? qemuBackend?.sendKeyCombo(["ctrl", "shift", "esc"]) }
+
+    public func sendFallbackPointerClick(
+        x: Int,
+        y: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        button: String = "left",
+        down: Bool
+    ) {
+        guard runtimeState == .running, let backend = qemuBackend else { return }
+        inputFallbackQueue.async {
+            try? backend.sendPointerClickEvent(
+                x: x,
+                y: y,
+                screenWidth: screenWidth,
+                screenHeight: screenHeight,
+                button: button,
+                down: down
+            )
+        }
+    }
 
     public func restartGuest() {
         if let backend = qemuBackend, runtimeState == .running {

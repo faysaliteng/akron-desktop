@@ -24,6 +24,7 @@ private final class RFBTransport: @unchecked Sendable {
     private let sendQueue = DispatchQueue(label: "com.akron.rfb.send", qos: .userInteractive)
     private var activeFD: Int32 = -1
     private let fdLock = NSLock()
+    private let writeLock = NSLock()
 
     var onStateChange: (@Sendable (_ connected: Bool, _ width: Int, _ height: Int, _ error: String?) -> Void)?
     var onFrame: (@Sendable (_ image: CGImage, _ rawPixels: Data, _ width: Int, _ height: Int) -> Void)?
@@ -66,6 +67,13 @@ private final class RFBTransport: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    private func writeSynchronized(fd: Int32, data: Data) -> Bool {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        return Self.writeBytes(fd: fd, data: data)
+    }
+
     func sendPacket(_ packet: Data) {
         sendQueue.async { [weak self] in
             guard let self else { return }
@@ -73,7 +81,9 @@ private final class RFBTransport: @unchecked Sendable {
             let fd = self.activeFD
             self.fdLock.unlock()
             guard fd >= 0 else { return }
-            _ = Self.writeBytes(fd: fd, data: packet)
+            if !self.writeSynchronized(fd: fd, data: packet) {
+                Darwin.shutdown(fd, SHUT_RDWR)
+            }
         }
     }
 
@@ -129,7 +139,7 @@ private final class RFBTransport: @unchecked Sendable {
         let serverVer = String(decoding: verData, as: UTF8.self)
         let is38 = serverVer.contains("003.008")
         let is37 = serverVer.contains("003.007")
-        guard Self.writeBytes(fd: fd, data: Data("RFB 003.008\n".utf8)) else { return }
+        guard writeSynchronized(fd: fd, data: Data("RFB 003.008\n".utf8)) else { return }
 
         // 2. Security negotiation (expect None = 1)
         if is38 || is37 {
@@ -138,7 +148,7 @@ private final class RFBTransport: @unchecked Sendable {
             guard nTypes > 0, let types = Self.readExact(fd: fd, count: nTypes), types.contains(1) else {
                 return
             }
-            guard Self.writeBytes(fd: fd, data: Data([1])) else { return }
+            guard writeSynchronized(fd: fd, data: Data([1])) else { return }
             if is38 {
                 guard let res = Self.readExact(fd: fd, count: 4), Self.u32BE(res, 0) == 0 else { return }
             }
@@ -147,7 +157,7 @@ private final class RFBTransport: @unchecked Sendable {
         }
 
         // 3. ClientInit (shared=1) & ServerInit
-        guard Self.writeBytes(fd: fd, data: Data([1])) else { return }
+        guard writeSynchronized(fd: fd, data: Data([1])) else { return }
         guard let initHdr = Self.readExact(fd: fd, count: 24) else { return }
         var width = Int(Self.u16BE(initHdr, 0))
         var height = Int(Self.u16BE(initHdr, 2))
@@ -169,7 +179,7 @@ private final class RFBTransport: @unchecked Sendable {
         pf[14] = 16
         pf[15] = 8
         pf[16] = 0
-        guard Self.writeBytes(fd: fd, data: pf) else { return }
+        guard writeSynchronized(fd: fd, data: pf) else { return }
 
         // 5. SetEncodings: CopyRect (1), Raw (0), ExtendedDesktopSize (-308), DesktopSize (-223), RichCursor (-239)
         let encodings: [Int32] = [1, 0, -308, -223, -239]
@@ -182,7 +192,7 @@ private final class RFBTransport: @unchecked Sendable {
             var be = e.bigEndian
             enc.append(Data(bytes: &be, count: 4))
         }
-        guard Self.writeBytes(fd: fd, data: enc) else { return }
+        guard writeSynchronized(fd: fd, data: enc) else { return }
 
         onStateChange?(true, width, height, nil)
 
@@ -201,7 +211,7 @@ private final class RFBTransport: @unchecked Sendable {
             req.append(Data(bytes: &y0, count: 2))
             req.append(Data(bytes: &wBE, count: 2))
             req.append(Data(bytes: &hBE, count: 2))
-            guard Self.writeBytes(fd: fd, data: req) else { break }
+            guard writeSynchronized(fd: fd, data: req) else { break }
 
             incremental = 1
 
@@ -417,6 +427,11 @@ private final class RFBTransport: @unchecked Sendable {
     private static func openUnixSocket(path: String) -> Int32? {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var bufSize: Int32 = 262_144
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -659,7 +674,7 @@ public final class RFBClient: ObservableObject {
         guard pb.changeCount != lastSyncedChangeCount else { return }
         lastSyncedChangeCount = pb.changeCount
         guard let str = pb.string(forType: .string), !str.isEmpty else { return }
-        let data = Data(str.prefix(512 * 1024).utf8)
+        let data = Data(str.prefix(64 * 1024).utf8)
         var packet = Data(capacity: 8 + data.count)
         packet.append(6) // ClientCutText
         packet.append(contentsOf: [0, 0, 0])

@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Darwin
 import Foundation
@@ -583,5 +584,180 @@ struct ProductionSystemsTests {
         ctrl.toggleRuntimeAudioOutput()
         #expect(ctrl.isRuntimeAudioOutputMuted == true)
         #expect(ctrl.record.config.enableAudioOutput == false)
+    }
+
+    @Test("RFBClient serializes concurrent PointerEvents and large ClientCutText without framing corruption")
+    @MainActor
+    func rfbConcurrentWriteSerialization() async throws {
+        let sockDir = URL(fileURLWithPath: "/tmp/akron-rfb-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sockDir) }
+        let sockURL = sockDir.appendingPathComponent("vnc.sock")
+
+        let listenFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+        defer { if listenFD >= 0 { Darwin.close(listenFD) } }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(sockURL.path.utf8CString)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dst in
+                for i in 0..<pathBytes.count { dst[i] = pathBytes[i] }
+            }
+        }
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(listenFD, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindRes == 0)
+        #expect(Darwin.listen(listenFD, 2) == 0)
+
+        let lock = NSLock()
+        var pointerEvents: [(mask: UInt8, x: UInt16, y: UInt16)] = []
+        var cutTextLengths: [Int] = []
+        var fbReqCount = 0
+        var framingError: String?
+        let doneSem = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            func sendAll(_ fd: Int32, _ data: [UInt8]) -> Bool {
+                var off = 0
+                while off < data.count {
+                    let n = data.withUnsafeBytes { raw in
+                        Darwin.send(fd, raw.baseAddress! + off, data.count - off, 0)
+                    }
+                    if n <= 0 { return false }
+                    off += n
+                }
+                return true
+            }
+            func recvExact(_ fd: Int32, _ count: Int) -> [UInt8]? {
+                var buf = [UInt8](repeating: 0, count: count)
+                var off = 0
+                while off < count {
+                    let n = buf.withUnsafeMutableBytes { raw in
+                        Darwin.recv(fd, raw.baseAddress! + off, count - off, 0)
+                    }
+                    if n <= 0 { return nil }
+                    off += n
+                }
+                return buf
+            }
+
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            defer {
+                if clientFD >= 0 { Darwin.close(clientFD) }
+                doneSem.signal()
+            }
+            guard clientFD >= 0 else { return }
+
+            _ = sendAll(clientFD, Array("RFB 003.008\n".utf8))
+            _ = recvExact(clientFD, 12)
+            _ = sendAll(clientFD, [1, 1]) // None auth
+            _ = recvExact(clientFD, 1)
+            _ = sendAll(clientFD, [0, 0, 0, 0]) // SecurityResult OK
+            _ = recvExact(clientFD, 1) // ClientInit
+
+            var serverInit = [UInt8](repeating: 0, count: 28)
+            serverInit[0] = 0x07; serverInit[1] = 0x80 // 1920
+            serverInit[2] = 0x04; serverInit[3] = 0x38 // 1080
+            serverInit[23] = 4 // nameLen = 4
+            serverInit[24] = 0x51; serverInit[25] = 0x45; serverInit[26] = 0x4D; serverInit[27] = 0x55
+            _ = sendAll(clientFD, serverInit)
+
+            let deadline = Date().addingTimeInterval(5.0)
+            while Date() < deadline {
+                guard let msgHead = recvExact(clientFD, 1) else { break }
+                switch msgHead[0] {
+                case 0: // SetPixelFormat
+                    if recvExact(clientFD, 19) == nil { break }
+                case 2: // SetEncodings
+                    guard let hdr = recvExact(clientFD, 3) else { break }
+                    let nEnc = (Int(hdr[1]) << 8) | Int(hdr[2])
+                    _ = recvExact(clientFD, nEnc * 4)
+                case 3: // FramebufferUpdateRequest
+                    guard recvExact(clientFD, 9) != nil else { break }
+                    lock.lock()
+                    fbReqCount += 1
+                    lock.unlock()
+                    // Reply with 1 tiny Raw 1x1 rect so client keeps looping and sending requests
+                    var upd = [UInt8](repeating: 0, count: 20)
+                    upd[0] = 0; upd[2] = 0; upd[3] = 1
+                    upd[8] = 0; upd[9] = 1; upd[10] = 0; upd[11] = 1
+                    _ = sendAll(clientFD, upd)
+                case 4: // KeyEvent
+                    if recvExact(clientFD, 7) == nil { break }
+                case 5: // PointerEvent
+                    guard let payload = recvExact(clientFD, 5) else { break }
+                    let mask = payload[0]
+                    let x = (UInt16(payload[1]) << 8) | UInt16(payload[2])
+                    let y = (UInt16(payload[3]) << 8) | UInt16(payload[4])
+                    lock.lock()
+                    pointerEvents.append((mask, x, y))
+                    let seenCount = pointerEvents.count
+                    lock.unlock()
+                    if seenCount >= 100 {
+                        return
+                    }
+                case 6: // ClientCutText
+                    guard let hdr = recvExact(clientFD, 7) else { break }
+                    let len = (Int(hdr[3]) << 24) | (Int(hdr[4]) << 16) | (Int(hdr[5]) << 8) | Int(hdr[6])
+                    guard let payload = recvExact(clientFD, len) else { break }
+                    let valid = payload.allSatisfy { $0 == UInt8(ascii: "A") }
+                    lock.lock()
+                    if !valid { framingError = "Corrupted ClientCutText payload" }
+                    cutTextLengths.append(len)
+                    lock.unlock()
+                default:
+                    lock.lock()
+                    framingError = "Invalid RFB message type \(msgHead[0])"
+                    lock.unlock()
+                    return
+                }
+            }
+        }
+
+        let client = RFBClient()
+        client.connect(unixSocketPath: sockURL.path)
+
+        let connDeadline = Date().addingTimeInterval(3.0)
+        while !client.isConnected && Date() < connDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(client.isConnected)
+
+        let pb = NSPasteboard.general
+        let prevString = pb.string(forType: .string)
+        pb.clearContents()
+        pb.setString(String(repeating: "A", count: 48 * 1024), forType: .string)
+        client.syncHostClipboardIfNeeded()
+        if let prevString {
+            pb.clearContents()
+            pb.setString(prevString, forType: .string)
+        }
+
+        for i in 0..<50 {
+            let x = UInt16(100 + i)
+            let y = UInt16(200 + i)
+            client.sendPointerEvent(buttonMask: 1, x: x, y: y)
+            client.sendPointerEvent(buttonMask: 0, x: x, y: y)
+        }
+
+        _ = doneSem.wait(timeout: .now() + 5.0)
+        client.disconnect()
+
+        lock.lock()
+        let capturedErr = framingError
+        let capturedPointerCount = pointerEvents.count
+        let capturedCutLens = cutTextLengths
+        let capturedFBReqs = fbReqCount
+        lock.unlock()
+
+        #expect(capturedErr == nil)
+        #expect(capturedFBReqs >= 1)
+        #expect(capturedCutLens.contains(48 * 1024))
+        #expect(capturedPointerCount == 100)
     }
 }

@@ -23,7 +23,7 @@ private struct MetalViewportUniforms {
 /// cropped Coherence HWND regions, and automatic CoreGraphics fallback when headless.
 final class MetalRFBCanvasNSView: NSView, MTKViewDelegate {
     private weak var rfbClient: RFBClient?
-    private weak var controller: VMController?
+    weak var controller: VMController?
 
     private var mtkView: PassiveMTKView?
     private var device: MTLDevice?
@@ -43,13 +43,17 @@ final class MetalRFBCanvasNSView: NSView, MTKViewDelegate {
     private let clearColor: MTLClearColor
 
     private var buttonMask: UInt8 = 0
+    private var lastGuestPoint: (UInt16, UInt16) = (0, 0)
     private var heldModifiers: NSEvent.ModifierFlags = []
     private var keysymTracker = KeysymReleaseTracker()
     private var activeGuestCursor: NSCursor?
     private var trackingAreaRef: NSTrackingArea?
 
     override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     init(
         rfbClient: RFBClient?,
@@ -311,7 +315,7 @@ final class MetalRFBCanvasNSView: NSView, MTKViewDelegate {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.activeInKeyWindow, .mouseMoved, .cursorUpdate, .inVisibleRect],
+            options: [.activeAlways, .mouseMoved, .cursorUpdate, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -319,9 +323,23 @@ final class MetalRFBCanvasNSView: NSView, MTKViewDelegate {
         trackingAreaRef = area
     }
 
+    override func becomeFirstResponder() -> Bool {
+        DispatchQueue.main.async { [weak self] in
+            self?.rfbClient?.syncHostClipboardIfNeeded()
+        }
+        return super.becomeFirstResponder()
+    }
+
     override func resignFirstResponder() -> Bool {
         releaseAllKeysAndModifiers()
         return super.resignFirstResponder()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            releaseAllKeysAndModifiers()
+        }
+        super.viewWillMove(toWindow: newWindow)
     }
 
     private func guestCoords(from event: NSEvent) -> (UInt16, UInt16)? {
@@ -338,7 +356,14 @@ final class MetalRFBCanvasNSView: NSView, MTKViewDelegate {
         let rawY = Int((src.minY + ny * src.height).rounded())
         let gx = UInt16(min(max(0, rawX), max(0, srcW - 1)))
         let gy = UInt16(min(max(0, rawY), max(0, srcH - 1)))
+        lastGuestPoint = (gx, gy)
         return (gx, gy)
+    }
+
+    private func fallbackDimensions() -> (Int, Int) {
+        let w = fbWidth > 0 ? fbWidth : max(1, currentImage?.width ?? 1920)
+        let h = fbHeight > 0 ? fbHeight : max(1, currentImage?.height ?? 1080)
+        return (w, h)
     }
 
     private func sendMouse(_ event: NSEvent) {
@@ -346,32 +371,70 @@ final class MetalRFBCanvasNSView: NSView, MTKViewDelegate {
         rfbClient?.sendPointerEvent(buttonMask: buttonMask, x: x, y: y)
     }
 
-    override func mouseDown(with event: NSEvent) {
+    private func handleButtonDown(_ event: NSEvent, bit: UInt8, qmpName: String) {
         window?.makeFirstResponder(self)
-        rfbClient?.syncHostClipboardIfNeeded()
-        buttonMask |= 1
-        sendMouse(event)
+        guard let (x, y) = guestCoords(from: event) else { return }
+        if (buttonMask & bit) != 0 {
+            buttonMask &= ~bit
+            rfbClient?.sendPointerEvent(buttonMask: buttonMask, x: x, y: y)
+        }
+        buttonMask |= bit
+        if rfbClient?.isConnected == true {
+            rfbClient?.sendPointerEvent(buttonMask: buttonMask, x: x, y: y)
+        } else {
+            let (w, h) = fallbackDimensions()
+            controller?.sendFallbackPointerClick(x: Int(x), y: Int(y), screenWidth: w, screenHeight: h, button: qmpName, down: true)
+        }
+    }
+
+    private func handleButtonUp(_ event: NSEvent, bit: UInt8, qmpName: String) {
+        guard let (x, y) = guestCoords(from: event) else {
+            buttonMask &= ~bit
+            return
+        }
+        buttonMask &= ~bit
+        if rfbClient?.isConnected == true {
+            rfbClient?.sendPointerEvent(buttonMask: buttonMask, x: x, y: y)
+        } else {
+            let (w, h) = fallbackDimensions()
+            controller?.sendFallbackPointerClick(x: Int(x), y: Int(y), screenWidth: w, screenHeight: h, button: qmpName, down: false)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        handleButtonDown(event, bit: 1, qmpName: "left")
     }
 
     override func mouseUp(with event: NSEvent) {
-        buttonMask &= ~1
-        sendMouse(event)
+        handleButtonUp(event, bit: 1, qmpName: "left")
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
-        buttonMask |= 4
-        sendMouse(event)
+        handleButtonDown(event, bit: 4, qmpName: "right")
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        buttonMask &= ~4
+        handleButtonUp(event, bit: 4, qmpName: "right")
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        handleButtonDown(event, bit: 2, qmpName: "middle")
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        handleButtonUp(event, bit: 2, qmpName: "middle")
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        if NSEvent.pressedMouseButtons == 0 && buttonMask != 0 {
+            buttonMask = 0
+        }
         sendMouse(event)
     }
 
-    override func mouseMoved(with event: NSEvent) { sendMouse(event) }
     override func mouseDragged(with event: NSEvent) { sendMouse(event) }
     override func rightMouseDragged(with event: NSEvent) { sendMouse(event) }
+    override func otherMouseDragged(with event: NSEvent) { sendMouse(event) }
 
     override func scrollWheel(with event: NSEvent) {
         guard let (x, y) = guestCoords(from: event) else { return }
@@ -418,6 +481,10 @@ final class MetalRFBCanvasNSView: NSView, MTKViewDelegate {
     }
 
     private func releaseAllKeysAndModifiers() {
+        if buttonMask != 0 {
+            buttonMask = 0
+            rfbClient?.sendPointerEvent(buttonMask: 0, x: lastGuestPoint.0, y: lastGuestPoint.1)
+        }
         for sym in keysymTracker.releaseAll() {
             rfbClient?.sendKeyEvent(down: false, keysym: sym)
         }

@@ -88,7 +88,7 @@ final class CoherenceAppWindowController: NSWindowController, NSWindowDelegate {
         } else {
             win.titleVisibility = .hidden
             win.titlebarAppearsTransparent = true
-            win.isMovableByWindowBackground = true
+            win.isMovableByWindowBackground = false
         }
 
         // For AVF Linux/macOS VMs, embed live VZVirtualMachineView directly in chromeless Coherence
@@ -149,6 +149,8 @@ final class CoherenceAppWindowController: NSWindowController, NSWindowDelegate {
         }
         if let avf = avfHostView {
             window?.makeFirstResponder(avf)
+        } else {
+            window?.makeFirstResponder(canvasView)
         }
     }
 

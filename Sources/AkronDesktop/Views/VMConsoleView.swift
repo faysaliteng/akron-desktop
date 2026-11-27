@@ -198,13 +198,14 @@ struct VMConsoleView: View {
             }
 
             ZStack(alignment: .top) {
-                VSplitView {
+                VStack(spacing: 0) {
                     ZStack {
                         Color.black
 
                         if let backend = controller.qemuBackend, controller.runtimeState.isActive {
                             RFBDisplayViewRepresentable(
                                 rfbClient: rfbClient,
+                                controller: controller,
                                 scaleMode: scaleMode
                             )
                             .onAppear {
@@ -240,6 +241,7 @@ struct VMConsoleView: View {
                                         .font(.callout.weight(.medium))
                                         .foregroundStyle(.white.opacity(0.85))
                                 }
+                                .allowsHitTesting(false)
                             }
                         } else if let vm = controller.virtualMachine, controller.runtimeState.isActive {
                             VZVirtualMachineViewRepresentable(
@@ -254,15 +256,17 @@ struct VMConsoleView: View {
                         } else {
                             stoppedOverlay
                         }
-
+                    }
+                    .frame(minHeight: 360)
+                    .overlay(alignment: .topTrailing) {
                         // Optional Floating Corner Pro Telemetry HUD Pill (off by default)
                         if showProHUD && controller.runtimeState == .running {
                             floatingProHUD
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                                 .padding(12)
                                 .allowsHitTesting(false)
                         }
-
+                    }
+                    .overlay(alignment: .top) {
                         // Boot CD banner (only shown when explicitly booting CD First)
                         if showBootHint && controller.record.config.isoPath != nil && controller.runtimeState == .running && controller.record.config.bootOrder == .cdFirst {
                             HStack(spacing: 10) {
@@ -281,10 +285,10 @@ struct VMConsoleView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                             .background(.ultraThinMaterial, in: Capsule())
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                             .padding(.top, 10)
                         }
-
+                    }
+                    .overlay(alignment: .bottom) {
                         // Auto-dismissing Floating Toast Banner
                         if let toastMessage {
                             HStack(spacing: 8) {
@@ -299,30 +303,31 @@ struct VMConsoleView: View {
                             .background(Color.black.opacity(0.78), in: Capsule())
                             .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.75))
                             .shadow(radius: 8)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                             .padding(.bottom, 16)
+                            .allowsHitTesting(false)
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
                         }
                     }
-                    .frame(minHeight: 360)
 
                     if showSerialPane {
+                        Divider()
                         serialConsoleDrawer
+                            .frame(height: 190)
                     }
                 }
 
-                // Auto-hiding top hover zone & reveal bar when in Full Screen
+                // Auto-hiding top hover zone & reveal bar when in Full Screen (strictly top edge, never spans screen height)
                 if windowCoord.isFullScreen {
-                    VStack(spacing: 0) {
+                    Group {
                         if fullScreenHeaderHovered {
                             integratedHeaderBar
                                 .transition(.move(edge: .top).combined(with: .opacity))
                         } else {
                             Color.clear
-                                .frame(height: 8)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 6)
                                 .contentShape(Rectangle())
                         }
-                        Spacer()
                     }
                     .onHover { hovering in
                         withAnimation(.easeInOut(duration: 0.16)) {
@@ -1473,10 +1478,11 @@ private struct CPUSparklineView: View {
 
 private struct RFBDisplayViewRepresentable: NSViewRepresentable {
     @ObservedObject var rfbClient: RFBClient
+    let controller: VMController
     let scaleMode: ConsoleScaleMode
 
     func makeNSView(context: Context) -> MetalRFBCanvasNSView {
-        let view = MetalRFBCanvasNSView(rfbClient: rfbClient)
+        let view = MetalRFBCanvasNSView(rfbClient: rfbClient, controller: controller)
         DispatchQueue.main.async {
             view.window?.makeFirstResponder(view)
         }
@@ -1484,6 +1490,7 @@ private struct RFBDisplayViewRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MetalRFBCanvasNSView, context: Context) {
+        nsView.controller = controller
         nsView.update(
             frameBuffer: rfbClient.latestFrameBuffer,
             image: rfbClient.currentImage,

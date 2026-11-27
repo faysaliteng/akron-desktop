@@ -565,6 +565,26 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         _ = try sendRawQMP(json)
     }
 
+    public func sendPointerClickEvent(
+        x: Int,
+        y: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        button: String = "left",
+        down: Bool
+    ) throws {
+        let safeW = max(2, screenWidth)
+        let safeH = max(2, screenHeight)
+        let clampedX = min(max(0, x), safeW - 1)
+        let clampedY = min(max(0, y), safeH - 1)
+        let qmpX = (clampedX * 32767) / (safeW - 1)
+        let qmpY = (clampedY * 32767) / (safeH - 1)
+        let btnName = (button == "right" || button == "middle") ? button : "left"
+        let downLit = down ? "true" : "false"
+        let json = #"{"execute":"input-send-event","arguments":{"events":[{"type":"abs","data":{"axis":"x","value":\#(qmpX)}},{"type":"abs","data":{"axis":"y","value":\#(qmpY)}},{"type":"btn","data":{"down":\#(downLit),"button":"\#(btnName)"}}]}}"#
+        _ = try sendRawQMP(json)
+    }
+
     public func captureScreenshot(to pngURL: URL) throws {
         let ppmURL = runtimeDirURL.appendingPathComponent("screen-\(UUID().uuidString.prefix(8)).ppm")
         defer { try? FileManager.default.removeItem(at: ppmURL) }
@@ -927,7 +947,7 @@ public final class QEMUHVFBackend: @unchecked Sendable {
 
         args += [
             "-display", "none",
-            "-vnc", "unix:\(vncSocketURL.path)",
+            "-vnc", "unix:\(vncSocketURL.path),share=ignore",
             "-qmp", "unix:\(qmpSocketURL.path),server=on,wait=off"
         ]
 
