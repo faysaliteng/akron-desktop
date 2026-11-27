@@ -183,7 +183,10 @@ struct AppSettingsView: View {
 
             settingsCard("Akron Coherence Mode (⌃⌘C)") {
                 Toggle("Hide Windows taskbar automatically during Coherence", isOn: $appState.preferences.coherenceHideTaskbar)
-                Toggle("Automatically switch Windows VMs to Coherence after boot", isOn: $appState.preferences.coherenceAutoEnterOnBoot)
+                Toggle("Auto-enter Coherence on Windows boot (Off by default)", isOn: $appState.preferences.coherenceAutoEnterOnBoot)
+                Text("VMs always boot in normal Console mode by default. Enable Coherence manually anytime via the Coherence button or ⌃⌘C.")
+                    .font(.caption2)
+                    .foregroundStyle(AkronBrand.subtitleSlate)
                 Toggle("Show 2-step Coherence welcome guide when entering Coherence", isOn: $appState.preferences.showCoherenceOnboarding)
 
                 HStack {

@@ -242,4 +242,24 @@ struct ProductionSystemsTests {
         #expect(appcastParsed[0].version == "1.2.0")
         #expect(appcastParsed[0].expectedSHA256 == digest)
     }
+
+    @Test("Coherence defaults to OFF on boot and onboarding suppression persists cleanly")
+    func coherenceDefaultsOffAndOnboardingPersists() throws {
+        let defaults = AppPreferences()
+        #expect(defaults.coherenceAutoEnterOnBoot == false)
+        #expect(defaults.showCoherenceOnboarding == true)
+
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = VMBundleStore(rootDirectory: dir)
+
+        var prefs = store.loadPreferences()
+        #expect(prefs.coherenceAutoEnterOnBoot == false)
+        prefs.showCoherenceOnboarding = false
+        try store.savePreferences(prefs)
+
+        let reloaded = store.loadPreferences()
+        #expect(reloaded.coherenceAutoEnterOnBoot == false)
+        #expect(reloaded.showCoherenceOnboarding == false)
+    }
 }

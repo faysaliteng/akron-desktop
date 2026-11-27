@@ -336,15 +336,8 @@ final class CoherenceManager: ObservableObject {
             return
         }
 
-        let binding = Binding<Bool>(
-            get: { [weak appState] in appState?.preferences.showCoherenceOnboarding ?? true },
-            set: { [weak appState] val in
-                appState?.preferences.showCoherenceOnboarding = val
-            }
-        )
-
         let view = CoherenceOnboardingSheet(
-            showOnEntry: binding,
+            appState: appState,
             glossPreset: appState.preferences.carbonGlossPreset,
             accent: AkronBrand.accentColor(hex: appState.preferences.accentThemeHex)
         ) { [weak self] in
@@ -352,17 +345,17 @@ final class CoherenceManager: ObservableObject {
         }
 
         let host = NSHostingView(rootView: view)
-        host.frame = NSRect(x: 0, y: 0, width: 560, height: 390)
+        host.frame = NSRect(x: 0, y: 0, width: 560, height: 396)
 
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 390),
+        let panel = KeyableOnboardingWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 396),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
-        panel.isMovableByWindowBackground = true
+        panel.isMovableByWindowBackground = false
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.level = .floating
@@ -575,4 +568,9 @@ private struct CoherenceDockHostView: View {
             onExitCoherence: onExitCoherence
         )
     }
+}
+
+private final class KeyableOnboardingWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 }

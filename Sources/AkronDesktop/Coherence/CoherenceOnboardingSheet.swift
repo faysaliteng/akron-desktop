@@ -4,7 +4,7 @@ import AkronCore
 /// Guided 2-step Parallels-inspired Coherence Mode onboarding modal styled in
 /// Glossy Emerald-Green Carbon-Fiber.
 struct CoherenceOnboardingSheet: View {
-    @Binding var showOnEntry: Bool
+    @ObservedObject var appState: AppState
     var glossPreset: CarbonGlossPreset = .balanced
     var accent: Color = AkronBrand.emerald
     let onDismiss: () -> Void
@@ -48,13 +48,33 @@ struct CoherenceOnboardingSheet: View {
                     .overlay(Color.white.opacity(0.08))
 
                 HStack(spacing: 12) {
-                    Toggle("Don't show again", isOn: Binding(
-                        get: { !showOnEntry },
-                        set: { showOnEntry = !$0 }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.8))
+                    Button {
+                        appState.preferences.showCoherenceOnboarding.toggle()
+                    } label: {
+                        HStack(spacing: 8) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(!appState.preferences.showCoherenceOnboarding ? AkronBrand.emerald : Color.white.opacity(0.08))
+                                    .frame(width: 16, height: 16)
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(!appState.preferences.showCoherenceOnboarding ? AkronBrand.emeraldBright : Color.white.opacity(0.35), lineWidth: 1.1)
+                                    .frame(width: 16, height: 16)
+                                if !appState.preferences.showCoherenceOnboarding {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            Text("Don't show again")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.88))
+                        }
+                        .padding(.vertical, 4)
+                        .padding(.trailing, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("coherence-dont-show-again")
 
                     Spacer()
 
