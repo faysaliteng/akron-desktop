@@ -76,11 +76,32 @@ final class MenuBarStatusController: NSObject, NSMenuDelegate {
                 }
 
                 sub.addItem(.separator())
+                sub.addItem(makeActionItem("Pause") {
+                    ctrl.pause()
+                })
                 sub.addItem(makeActionItem("Suspend State to Disk") {
                     ctrl.suspend()
                 })
+                sub.addItem(makeActionItem("Restart Guest") {
+                    ctrl.restartGuest()
+                })
                 sub.addItem(makeActionItem("Shut Down") {
                     ctrl.requestGracefulStop()
+                })
+                sub.addItem(makeActionItem("Force Power Off") {
+                    ctrl.forceStop()
+                })
+            } else if ctrl.runtimeState.isActive {
+                if ctrl.runtimeState == .paused {
+                    sub.addItem(makeActionItem("Resume") {
+                        ctrl.resume()
+                    })
+                    sub.addItem(makeActionItem("Shut Down") {
+                        ctrl.requestGracefulStop()
+                    })
+                }
+                sub.addItem(makeActionItem("Force Power Off") {
+                    ctrl.forceStop()
                 })
             } else {
                 let startTitle = (ctrl.runtimeState == .suspended || ctrl.runtimeState == .paused) ? "Resume" : "Start"

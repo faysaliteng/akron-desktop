@@ -51,6 +51,8 @@ struct AkronCLI {
                 try await runUpdate(args: Array(args.dropFirst()), store: store)
             case "usb-list":
                 runUSBList()
+            case "serve-mac-files":
+                try runServeMacFiles(args: Array(args.dropFirst()), store: store)
             case "help", "-h", "--help":
                 printUsage()
             default:
@@ -884,6 +886,64 @@ struct AkronCLI {
         }
     }
 
+    private static func runServeMacFiles(args: [String], store: VMBundleStore) throws {
+        var port: UInt16 = 29545
+        var watchPID: Int32?
+        var vmIdentifier: String?
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--port":
+                if i + 1 < args.count, let parsed = UInt16(args[i + 1]) {
+                    port = parsed
+                    i += 2
+                } else {
+                    throw CLIError.invalidArgument("--port requires a TCP port (1-65535)")
+                }
+            case "--watch-pid":
+                if i + 1 < args.count, let parsed = Int32(args[i + 1]), parsed > 0 {
+                    watchPID = parsed
+                    i += 2
+                } else {
+                    throw CLIError.invalidArgument("--watch-pid requires a positive process ID")
+                }
+            case "--vm":
+                if i + 1 < args.count {
+                    vmIdentifier = args[i + 1]
+                    i += 2
+                } else {
+                    throw CLIError.invalidArgument("--vm requires a VM name or UUID")
+                }
+            default:
+                i += 1
+            }
+        }
+
+        var enableMacFiles = true
+        var customShares: [SharedFolderConfig] = []
+        if let vmIdentifier, let record = try? store.findVM(identifier: vmIdentifier) {
+            enableMacFiles = record.config.enableMacFilesSharing
+            customShares = record.config.sharedFolders
+        }
+
+        let server = MacSharedFolderServer()
+        let boundPort = try server.start(
+            preferredPort: port,
+            enableMacFiles: enableMacFiles,
+            customShares: customShares
+        )
+        print("Mac Files WebDAV server listening on 127.0.0.1:\(boundPort) (\(server.currentShares().count) shares)")
+        fflush(stdout)
+
+        while true {
+            if let pid = watchPID, kill(pid, 0) != 0, errno == ESRCH {
+                server.stop()
+                return
+            }
+            Thread.sleep(forTimeInterval: 1.0)
+        }
+    }
+
     private static func printUsage() {
         print("""
         akronctl — Akron Desktop Virtualization CLI & MCP Server
@@ -909,6 +969,7 @@ struct AkronCLI {
           mcp-serve                            Start built-in MCP JSON-RPC 2.0 server over stdio
           update [--check]                     Check GitHub Releases / Appcast for Akron Desktop OTA updates
           usb-list                             List physical host USB 3.0 devices available for passthrough
+          serve-mac-files [--port P]           Start standalone Mac Files WebDAV host server (127.0.0.1:29545)
         """)
     }
 }

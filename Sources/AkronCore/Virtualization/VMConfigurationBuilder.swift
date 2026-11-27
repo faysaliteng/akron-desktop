@@ -166,20 +166,25 @@ public enum VMConfigurationBuilder {
             vz.audioDevices = [sound]
         }
 
-        // 7. Directory Sharing (Host Shared Folders + Rosetta 2 for Linux)
+        // 7. Directory Sharing (Mac Files + Host Shared Folders + Rosetta 2 for Linux)
         var directorySharingDevices: [VZDirectorySharingDeviceConfiguration] = []
+        var shareDict: [String: VZSharedDirectory] = [:]
+        if config.enableMacFilesSharing {
+            for entry in MacSharedFolderServer.defaultMacUserShares() {
+                shareDict[entry.name] = VZSharedDirectory(url: entry.hostURL, readOnly: entry.readOnly)
+            }
+        }
         let validFolders = config.sharedFolders.filter {
             FileManager.default.fileExists(atPath: $0.hostPath)
         }
-        if !validFolders.isEmpty {
-            var shareDict: [String: VZSharedDirectory] = [:]
-            for folder in validFolders {
-                let key = uniqueShareKey(base: folder.name, existing: Set(shareDict.keys))
-                shareDict[key] = VZSharedDirectory(
-                    url: URL(fileURLWithPath: folder.hostPath, isDirectory: true),
-                    readOnly: folder.readOnly
-                )
-            }
+        for folder in validFolders {
+            let key = uniqueShareKey(base: folder.name, existing: Set(shareDict.keys))
+            shareDict[key] = VZSharedDirectory(
+                url: URL(fileURLWithPath: folder.hostPath, isDirectory: true),
+                readOnly: folder.readOnly
+            )
+        }
+        if !shareDict.isEmpty {
             let multiShare = VZMultipleDirectoryShare(directories: shareDict)
             let tag: String
             if #available(macOS 13.0, *), config.osFamily.isMacOS {

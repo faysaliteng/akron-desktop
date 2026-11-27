@@ -262,7 +262,7 @@ private struct ActionsMenuBody: View {
                 }
             }
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(ctrl.runtimeState == .running)
+            .disabled(ctrl.runtimeState.isActive && ctrl.runtimeState != .paused)
 
             Button("Pause") { ctrl.pause() }
                 .disabled(ctrl.runtimeState != .running)
@@ -273,7 +273,7 @@ private struct ActionsMenuBody: View {
             Button("Restart Guest") { ctrl.restartGuest() }
                 .disabled(ctrl.runtimeState != .running)
 
-            Button("Shut Down") { ctrl.requestGracefulStop() }
+            Button(ctrl.runtimeState == .stopping ? "Shut Down Now (Escalate)" : "Shut Down") { ctrl.requestGracefulStop() }
                 .disabled(!ctrl.runtimeState.isActive)
 
             Button("Force Power Off") { ctrl.forceStop() }

@@ -319,7 +319,7 @@ struct ControlCenterView: View {
             }
 
             Section {
-                ForEach(appState.preferences.projects) { proj in
+                ForEach(appState.preferences.projects.filter { !$0.isPinned }) { proj in
                     projectRow(proj, isPinnedSection: false)
                 }
             } header: {
@@ -1021,6 +1021,15 @@ private struct VMCardRow: View {
                 ProgressView()
                     .controlSize(.small)
                     .tint(AkronBrand.emeraldBright)
+                if controller.runtimeState == .stopping || controller.runtimeState == .starting {
+                    Button {
+                        controller.forceStop()
+                    } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .foregroundStyle(.red)
+                    }
+                    .help("Force Power Off Immediately")
+                }
             }
 
             Button {
@@ -1034,7 +1043,15 @@ private struct VMCardRow: View {
                 if controller.runtimeState == .running {
                     Button("Pause VM") { controller.pause() }
                     Button("Suspend State to Disk") { controller.suspend() }
-                    Button("Shut Down Gracefully") { controller.requestGracefulStop() }
+                    Button("Restart Guest") { controller.restartGuest() }
+                } else if controller.runtimeState == .paused {
+                    Button("Resume VM") { controller.resume() }
+                    Button("Suspend State to Disk") { controller.suspend() }
+                }
+                if controller.runtimeState.isActive {
+                    if controller.runtimeState != .stopping {
+                        Button("Shut Down Gracefully") { controller.requestGracefulStop() }
+                    }
                     Button("Force Power Off", role: .destructive) { onForceOff() }
                     Divider()
                 }

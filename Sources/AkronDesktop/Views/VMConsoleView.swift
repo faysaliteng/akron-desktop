@@ -743,23 +743,32 @@ struct VMConsoleView: View {
     }
 
     private var sharedFolderMenu: some View {
-        let hasShares = !controller.record.config.sharedFolders.isEmpty
+        let macFilesOn = controller.record.config.enableMacFilesSharing
+        let hasShares = macFilesOn || !controller.record.config.sharedFolders.isEmpty
         return Menu {
-            if hasShares {
+            Button {
+                let updated = !macFilesOn
+                controller.updateSharedFolders(enableMacFiles: updated, customShares: controller.record.config.sharedFolders)
+                showToast(updated ? "Mac Files enabled (Desktop 'Mac Files' & Z: drive)." : "Mac Files sharing paused.")
+            } label: {
+                Label(
+                    macFilesOn ? "Mac Files Sharing: Enabled (Desktop & Z:)" : "Enable Mac Files Sharing (Desktop & Z:)",
+                    systemImage: macFilesOn ? "checkmark.circle.fill" : "macbook.and.iphone"
+                )
+            }
+            if !controller.record.config.sharedFolders.isEmpty {
+                Divider()
                 ForEach(controller.record.config.sharedFolders) { share in
                     Button("Open '\(share.name)' in Finder") {
                         NSWorkspace.shared.open(URL(fileURLWithPath: share.hostPath))
                     }
                 }
-                Divider()
-            } else {
-                Text("No Host Folders Shared Yet")
             }
-            Button("Share Mac Downloads Folder") {
-                shareHostFolder(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads"), name: "Downloads")
-            }
-            Button("Share Mac Desktop Folder") {
-                shareHostFolder(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop"), name: "Desktop")
+            Divider()
+            Button("Share Custom Mac Folder...") {
+                if let dir = AppState.pickDirectory(title: "Choose Mac Folder to Share with Guest") {
+                    shareHostFolder(dir, name: dir.lastPathComponent)
+                }
             }
             Button("Copy Guest Share Path") {
                 copyShareMountPath()
@@ -770,12 +779,12 @@ struct VMConsoleView: View {
                 showLocalSettings = true
             }
         } label: {
-            HeaderStripIconLabel(systemImage: "folder", dotColor: hasShares ? AkronBrand.cyan : nil)
+            HeaderStripIconLabel(systemImage: "folder", dotColor: hasShares ? AkronBrand.emeraldBright : nil)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .frame(width: 26, height: 22)
-        .help("Mac ↔ Guest Shared Folders")
+        .help("Mac ↔ Guest Shared Folders ('Mac Files' & Z: Drive)")
     }
 
     private var audioOutButton: some View {
@@ -976,10 +985,11 @@ struct VMConsoleView: View {
 
     private var powerActionsMenu: some View {
         let isRunning = controller.runtimeState == .running
+        let isActive = controller.runtimeState.isActive
         return Menu {
             if controller.runtimeState == .paused {
                 Button("Resume VM") { controller.resume() }
-            } else if !controller.runtimeState.isActive {
+            } else if !isActive {
                 Button(controller.runtimeState == .suspended ? "Resume from Saved State" : "Start VM") {
                     controller.start()
                 }
@@ -992,18 +1002,22 @@ struct VMConsoleView: View {
                 Button("Restart Guest") { controller.restartGuest() }
                 Divider()
                 Button("Shut Down Gracefully") { controller.requestGracefulStop() }
+            } else if isActive {
+                Text("Shutting Down / Transitioning...")
+            }
+            if isActive {
                 Button("Force Power Off", role: .destructive) {
-                    if appState.preferences.confirmBeforeForceOff {
-                        confirmForceOffAlert = true
-                    } else {
+                    if controller.runtimeState == .stopping || !appState.preferences.confirmBeforeForceOff {
                         controller.forceStop()
+                    } else {
+                        confirmForceOffAlert = true
                     }
                 }
             }
         } label: {
             HeaderStripIconLabel(
-                systemImage: isRunning ? "power" : "play.fill",
-                dotColor: isRunning ? .green : (controller.runtimeState == .paused ? .orange : nil)
+                systemImage: isActive ? "power" : "play.fill",
+                dotColor: isRunning ? .green : (isActive ? .orange : nil)
             )
         }
         .menuStyle(.borderlessButton)
@@ -1285,20 +1299,28 @@ struct VMConsoleView: View {
         var updated = controller.record.config
         if !updated.sharedFolders.contains(where: { $0.hostPath == url.path }) {
             updated.sharedFolders.append(SharedFolderConfig(hostPath: url.path, name: name, readOnly: false))
-            appState.updateConfig(updated, for: controller.record.bundleURL)
         }
+        controller.updateSharedFolders(enableMacFiles: updated.enableMacFilesSharing, customShares: updated.sharedFolders)
         copyShareMountPath()
     }
 
     private func copyShareMountPath() {
         let cfg = controller.record.config
+        let davPort = controller.qemuBackend?.macFilesWebDAVPort ?? 0
+        let activeDavPort = davPort > 0 ? davPort : 29545
         let path: String
-        if cfg.osFamily == .windows11 {
-            path = QEMUHVFBackend.isSambaInstalled ? #"\\10.0.2.4\qemu"# : "Check USB Drive in Windows Explorer"
+        if cfg.osFamily.isWindows {
+            if cfg.enableMacFilesSharing || !cfg.sharedFolders.isEmpty {
+                path = #"\\10.0.2.2@\#(activeDavPort)\DavWWWRoot"#
+            } else {
+                path = "Enable Mac Files in Shared Folders menu"
+            }
         } else if cfg.resolvedHypervisorEngine == .qemuHVF {
-            path = QEMUHVFBackend.isSambaInstalled
-                ? "sudo mount -t cifs //10.0.2.4/qemu /mnt/shared -o guest"
-                : "sudo mount /dev/disk/by-label/QEMU_VVFAT /mnt/shared"
+            if cfg.enableMacFilesSharing || !cfg.sharedFolders.isEmpty {
+                path = "http://10.0.2.2:\(activeDavPort)/"
+            } else {
+                path = "sudo mount /dev/disk/by-label/QEMU_VVFAT /mnt/shared"
+            }
         } else {
             path = "sudo mount -t virtiofs akron-share /mnt/shared"
         }

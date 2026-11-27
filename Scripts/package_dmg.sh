@@ -70,10 +70,12 @@ cat > "$APPCAST_PATH" <<XML
           <li>Native M-Series Mac FaceTime &amp; Continuity Camera sharing (USB/IP UVC 1.1) + Duplex Mic</li>
           <li>Hardware TPM 2.0 (swtpm) &amp; Live Physical USB 3.0 Passthrough</li>
           <li>Built-in MCP Server (akronctl mcp-serve) with 13 VM &amp; GUI automation tools</li>
-          <li>Akron Coherence Mode (Ctrl+Cmd+C) &amp; Guest Tools v2.1.0</li>
+          <li>Akron Coherence Mode (Ctrl+Cmd+C) &amp; Guest Tools v2.2.0</li>
+          <li>Built-in Mac Files WebDAV host server &amp; zero-hang VM power watchdog</li>
+          <li>1-Click Kali Linux, Ubuntu, &amp; Windows 11 QEMU HVF support with live session reattach</li>
         </ul>
       ]]></description>
-      <enclosure url="https://github.com/akronlogic/akron-desktop/releases/download/v${VERSION}/Akron-Desktop-v${VERSION}-macOS-arm64.zip"
+      <enclosure url="https://github.com/faysaliteng/akron-desktop/releases/download/v${VERSION}/Akron-Desktop-v${VERSION}-macOS-arm64.zip"
                  sparkle:version="${VERSION}"
                  sparkle:shortVersionString="${VERSION}"
                  akron:sha256="${ZIP_SHA}"

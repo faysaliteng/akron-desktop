@@ -142,7 +142,7 @@ final class AppState: ObservableObject {
                     existing.refreshRecord(record)
                     updatedControllers[record.id] = existing
                 } else {
-                    updatedControllers[record.id] = VMController(record: record, store: store)
+                    updatedControllers[record.id] = makeController(for: record)
                 }
             }
             self.controllers = updatedControllers
@@ -157,11 +157,19 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func makeController(for record: VMRecord) -> VMController {
+        let ctrl = VMController(record: record, store: store)
+        ctrl.onDidBecomeInactive = { [weak self] vmID in
+            self?.coherenceManager.exitCoherence(for: vmID)
+        }
+        return ctrl
+    }
+
     func controller(for record: VMRecord) -> VMController {
         if let existing = controllers[record.id] {
             return existing
         }
-        let fresh = VMController(record: record, store: store)
+        let fresh = makeController(for: record)
         controllers[record.id] = fresh
         return fresh
     }
@@ -171,7 +179,7 @@ final class AppState: ObservableObject {
             return existing
         }
         guard let record = vms.first(where: { $0.id == id }) else { return nil }
-        let fresh = VMController(record: record, store: store)
+        let fresh = makeController(for: record)
         controllers[id] = fresh
         return fresh
     }

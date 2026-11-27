@@ -517,14 +517,21 @@ public enum UnattendedProvisioner {
         return destinationISO
     }
 
-    // MARK: - Akron Coherence & MCP Guest Agent Bundle (v2.1.0)
+    // MARK: - Akron Coherence & MCP Guest Agent Bundle (v2.2.0)
 
     public static func buildWindowsCoherenceAgentPS1() -> String {
         return #"""
 $ErrorActionPreference = 'SilentlyContinue'
-$AkronAgentVersion = '2.1.0'
+$AkronAgentVersion = '2.2.0'
 $script:AkronCameraPort = 3240
 $script:LastCameraCheck = [DateTime]::MinValue
+$script:AkronMacFilesPort = 29545
+$script:LastMacFilesCheck = [DateTime]::MinValue
+$script:MacFilesConfiguredPort = 0
+try {
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'AkronCoherenceAgent' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    Start-Sleep -Milliseconds 150
+} catch {}
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @"
 using System;
@@ -616,6 +623,32 @@ public static class AkronWin32 {
     public static void SetTaskbarVisible(bool visible) {
         IntPtr tray = FindWindow("Shell_TrayWnd", null);
         if (tray != IntPtr.Zero) ShowWindow(tray, visible ? 5 : 0);
+    }
+
+    [DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+    [DllImport("advapi32.dll")] public static extern uint EventRegister(ref Guid ProviderId, IntPtr EnableCallback, IntPtr CallbackContext, out long RegHandle);
+    [DllImport("advapi32.dll")] public static extern uint EventWriteTransfer(long RegHandle, ref EVENT_DESCRIPTOR EventDescriptor, IntPtr ActivityId, IntPtr RelatedActivityId, uint UserDataCount, IntPtr UserData);
+    [DllImport("advapi32.dll")] public static extern uint EventUnregister(long RegHandle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct EVENT_DESCRIPTOR {
+        public ushort Id;
+        public byte Version;
+        public byte Channel;
+        public byte Level;
+        public byte Opcode;
+        public ushort Task;
+        public ulong Keyword;
+    }
+
+    public static void TriggerWebClientService() {
+        Guid g = new Guid("22b6d684-fa63-4578-87c9-effcbe6643c7");
+        long handle = 0;
+        if (EventRegister(ref g, IntPtr.Zero, IntPtr.Zero, out handle) == 0 && handle != 0) {
+            EVENT_DESCRIPTOR desc = new EVENT_DESCRIPTOR();
+            EventWriteTransfer(handle, ref desc, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
+            EventUnregister(handle);
+        }
     }
 }
 "@
@@ -724,6 +757,13 @@ function Invoke-HostCommand([string]$line, [System.IO.StreamWriter]$writer) {
                 $script:LastCameraCheck = [DateTime]::MinValue
                 Sync-AkronCamera
             }
+            "syncMacFiles" {
+                if ($obj.port -and [int]$obj.port -gt 0) {
+                    $script:AkronMacFilesPort = [int]$obj.port
+                }
+                $script:LastMacFilesCheck = [DateTime]::MinValue
+                Sync-AkronMacFiles
+            }
         }
     } catch {
         try {
@@ -765,9 +805,104 @@ function Sync-AkronCamera {
     } catch {}
 }
 
+function Sync-AkronMacFiles {
+    $now = [DateTime]::UtcNow
+    if (($now - $script:LastMacFilesCheck).TotalSeconds -lt 10) { return }
+    $script:LastMacFilesCheck = $now
+
+    $probe = $null
+    try {
+        $probe = [System.Net.Sockets.TcpClient]::new()
+        $iar = $probe.BeginConnect("10.0.2.2", $script:AkronMacFilesPort, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne(180, $false)) { return }
+        $probe.EndConnect($iar)
+    } catch {
+        return
+    } finally {
+        if ($probe -ne $null) { try { $probe.Close() } catch {} }
+    }
+
+    try {
+        $wc = Get-Service -Name WebClient -ErrorAction SilentlyContinue
+        if ($wc -ne $null -and $wc.Status -ne 'Running') {
+            [AkronWin32]::TriggerWebClientService()
+            for ($i = 0; $i -lt 15; $i++) {
+                Start-Sleep -Milliseconds 100
+                $wc = Get-Service -Name WebClient -ErrorAction SilentlyContinue
+                if ($wc -ne $null -and $wc.Status -eq 'Running') { break }
+            }
+        }
+    } catch {}
+
+    $davRoot = "\\10.0.2.2@$($script:AkronMacFilesPort)\DavWWWRoot"
+    try {
+        $macClsid = "HKCU:\Software\Classes\CLSID\{dede6ed1-7013-4991-b269-775ec466900f}"
+        $iconPath = "$env:SystemRoot\System32\imageres.dll,-185"
+        if ([System.IO.File]::Exists("C:\Program Files\Parallels\Parallels Tools\Plugins\DesktopUtilities.dll")) {
+            $iconPath = "C:\Program Files\Parallels\Parallels Tools\Plugins\DesktopUtilities.dll,-133"
+        }
+        New-Item -Path "$macClsid\DefaultIcon" -Force | Out-Null
+        Set-ItemProperty -Path $macClsid -Name "(default)" -Value "Mac Files" -Force
+        Set-ItemProperty -Path "$macClsid\DefaultIcon" -Name "(default)" -Value $iconPath -Force
+        New-Item -Path "$macClsid\InProcServer32" -Force | Out-Null
+        Set-ItemProperty -Path "$macClsid\InProcServer32" -Name "(default)" -Value "$env:SystemRoot\system32\shdocvw.dll" -Force
+        Set-ItemProperty -Path "$macClsid\InProcServer32" -Name "ThreadingModel" -Value "Apartment" -Force
+        New-Item -Path "$macClsid\Instance\InitPropertyBag" -Force | Out-Null
+        Set-ItemProperty -Path "$macClsid\Instance" -Name "CLSID" -Value "{0E5AAE11-A475-4c5b-AB00-C66DE400274E}" -Force
+        Set-ItemProperty -Path "$macClsid\Instance\InitPropertyBag" -Name "Attributes" -Type DWord -Value 0x11 -Force
+        Set-ItemProperty -Path "$macClsid\Instance\InitPropertyBag" -Name "TargetFolderPath" -Value $davRoot -Force
+        Set-ItemProperty -Path "$macClsid\Instance\InitPropertyBag" -Name "Target" -Value $davRoot -Force
+        New-Item -Path "$macClsid\ShellFolder" -Force | Out-Null
+        Set-ItemProperty -Path "$macClsid\ShellFolder" -Name "Attributes" -Type DWord -Value 0xf080004d -Force
+        Set-ItemProperty -Path "$macClsid\ShellFolder" -Name "WantsFORPARSING" -Value "" -Force
+        New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{dede6ed1-7013-4991-b269-775ec466900f}" -Force | Out-Null
+        Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{dede6ed1-7013-4991-b269-775ec466900f}" -Name "(default)" -Value "Mac Files" -Force
+
+        $icloudNS = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{64154b60-aee1-46f6-8eeb-42098cfd3429}"
+        if (Test-Path $icloudNS) {
+            $icloudClsid = "HKCU:\Software\Classes\CLSID\{64154b60-aee1-46f6-8eeb-42098cfd3429}"
+            $icloudIcon = "$env:SystemRoot\System32\imageres.dll,-1043"
+            if ([System.IO.File]::Exists("C:\Program Files\Parallels\Parallels Tools\Plugins\DesktopUtilities.dll")) {
+                $icloudIcon = "C:\Program Files\Parallels\Parallels Tools\Plugins\DesktopUtilities.dll,-128"
+            }
+            New-Item -Path "$icloudClsid\DefaultIcon" -Force | Out-Null
+            Set-ItemProperty -Path $icloudClsid -Name "(default)" -Value "iCloud Drive (Mac)" -Force
+            Set-ItemProperty -Path "$icloudClsid\DefaultIcon" -Name "(default)" -Value $icloudIcon -Force
+            New-Item -Path "$icloudClsid\InProcServer32" -Force | Out-Null
+            Set-ItemProperty -Path "$icloudClsid\InProcServer32" -Name "(default)" -Value "$env:SystemRoot\system32\shdocvw.dll" -Force
+            Set-ItemProperty -Path "$icloudClsid\InProcServer32" -Name "ThreadingModel" -Value "Apartment" -Force
+            New-Item -Path "$icloudClsid\Instance\InitPropertyBag" -Force | Out-Null
+            Set-ItemProperty -Path "$icloudClsid\Instance" -Name "CLSID" -Value "{0E5AAE11-A475-4c5b-AB00-C66DE400274E}" -Force
+            Set-ItemProperty -Path "$icloudClsid\Instance\InitPropertyBag" -Name "Attributes" -Type DWord -Value 0x11 -Force
+            Set-ItemProperty -Path "$icloudClsid\Instance\InitPropertyBag" -Name "TargetFolderPath" -Value "$davRoot\iCloud" -Force
+            New-Item -Path "$icloudClsid\ShellFolder" -Force | Out-Null
+            Set-ItemProperty -Path "$icloudClsid\ShellFolder" -Name "Attributes" -Type DWord -Value 0xf080004d -Force
+        }
+    } catch {}
+
+    try {
+        $existingZ = Get-PSDrive -Name Z -ErrorAction SilentlyContinue
+        if ($null -eq $existingZ -or ($existingZ.DisplayRoot -ne $davRoot)) {
+            if ($null -ne $existingZ) {
+                net.exe use Z: /delete /y 2>$null | Out-Null
+            }
+            net.exe use Z: $davRoot /persistent:yes 2>$null | Out-Null
+        }
+        $mpRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2"
+        $mpKey = Join-Path $mpRoot ("##10.0.2.2@$($script:AkronMacFilesPort)#DavWWWRoot")
+        New-Item -Path $mpKey -Force | Out-Null
+        Set-ItemProperty -Path $mpKey -Name "_LabelFromReg" -Value "Mac Files" -Force
+    } catch {}
+
+    if ($script:MacFilesConfiguredPort -ne $script:AkronMacFilesPort) {
+        $script:MacFilesConfiguredPort = $script:AkronMacFilesPort
+        try { [AkronWin32]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero) } catch {}
+    }
+}
+
 $coherenceWorkerScript = @'
 $ErrorActionPreference = 'SilentlyContinue'
-$AkronAgentVersion = '2.1.0'
+$AkronAgentVersion = '2.2.0'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @"
 using System;
@@ -929,10 +1064,11 @@ function Service-PendingRPC {
     }
 }
 
-# Main loop: strictly dedicated to low-latency RPC (port 29542) + Mac Camera USB/IP watchdog (never blocks on vioserial!)
+# Main loop: strictly dedicated to low-latency RPC (port 29542) + Mac Camera/Files watchdogs (never blocks on vioserial!)
 while ($true) {
     Service-PendingRPC
     Sync-AkronCamera
+    Sync-AkronMacFiles
     Start-Sleep -Milliseconds 25
 }
 """#
@@ -950,6 +1086,8 @@ while ($true) {
         @echo off
         set "AKRON_DIR=C:\\ProgramData\\Akron"
         if not exist "%AKRON_DIR%" mkdir "%AKRON_DIR%" >nul 2>&1
+        icacls "%AKRON_DIR%" /grant *S-1-5-32-545:(OI)(CI)M >nul 2>&1
+        reg delete "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run" /v AkronCoherenceAgentUser /f >nul 2>&1
         copy /Y "%~dp0AkronCoherenceAgent.ps1" "%AKRON_DIR%\\AkronCoherenceAgent.ps1" >nul 2>&1
         copy /Y "%~dp0Start-AkronCoherenceAgent.vbs" "%AKRON_DIR%\\Start-AkronCoherenceAgent.vbs" >nul 2>&1
         echo \(CoherenceProtocol.currentGuestAgentVersion)> "%AKRON_DIR%\\version.txt"
@@ -962,6 +1100,12 @@ while ($true) {
         reg add "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services" /v MaxCompressionLevel /t REG_DWORD /d 0 /f >nul 2>&1
         netsh advfirewall firewall set rule group="remote desktop" new enable=Yes >nul 2>&1
         netsh advfirewall firewall add rule name="Akron Coherence RPC" dir=in action=allow protocol=TCP localport=29541-29542 >nul 2>&1
+        rem Enable automatic Mac Files WebDAV access & 4 GB transfer limit
+        reg add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" /v BasicAuthLevel /t REG_DWORD /d 2 /f >nul 2>&1
+        reg add "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" /v FileSizeLimitInBytes /t REG_DWORD /d 0xffffffff /f >nul 2>&1
+        sc config WebClient start= auto >nul 2>&1
+        net start WebClient >nul 2>&1
+        powershell -NoProfile -Command "$hf = \\"$env:SystemRoot\\System32\\drivers\\etc\\hosts\\"; if (Test-Path $hf) { $c = Get-Content $hf | Where-Object { $_ -notmatch '^0\\.0\\.0\\.0\\s+(\\.psf|psf|Mac)\\b' }; Set-Content -Path $hf -Value $c -Encoding ASCII }" >nul 2>&1
         taskkill /F /IM wscript.exe >nul 2>&1
         powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='powershell.exe'\\" | Where-Object { $_.CommandLine -match 'AkronCoherenceAgent' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>&1
         start "" wscript.exe "%AKRON_DIR%\\Start-AkronCoherenceAgent.vbs"

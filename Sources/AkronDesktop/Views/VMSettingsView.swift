@@ -220,6 +220,7 @@ struct VMSettingsView: View {
                 Button("Save Changes") {
                     syncNetworkMode()
                     appState.updateConfig(draft, for: record.bundleURL)
+                    controller?.updateSharedFolders(enableMacFiles: draft.enableMacFilesSharing, customShares: draft.sharedFolders)
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -692,6 +693,10 @@ struct VMSettingsView: View {
             }
 
             CarbonSectionCard("Shared Folders, Clipboard & Rosetta 2") {
+                Toggle("Share Mac User Folders ('Mac Files' Desktop & Z: Drive)", isOn: $draft.enableMacFilesSharing)
+                Text("Automatically exposes Home, Desktop, Downloads, Documents, Pictures, Music, Movies, and iCloud Drive inside Windows 11 & Linux without needing Samba or Parallels.")
+                    .font(.caption2)
+                    .foregroundStyle(AkronBrand.subtitleSlate)
                 Toggle("Share Clipboard with Host (SPICE / VNC)", isOn: $draft.enableClipboardSharing)
                 if draft.osFamily.supportsRosetta {
                     Toggle("Expose Rosetta 2 Directory Share (x86_64 binaries)", isOn: $draft.enableRosetta)

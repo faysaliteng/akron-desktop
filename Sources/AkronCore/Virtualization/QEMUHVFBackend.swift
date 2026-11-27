@@ -44,6 +44,7 @@ public struct QEMURuntimeEndpoints: Codable, Equatable, Sendable {
     public var agentExecTCPPort: Int
     public var swtpmSocketPath: String?
     public var cameraUSBIPPort: Int?
+    public var macFilesWebDAVPort: Int?
     public var displayWidth: Int
     public var displayHeight: Int
 
@@ -57,6 +58,7 @@ public struct QEMURuntimeEndpoints: Codable, Equatable, Sendable {
         agentExecTCPPort: Int,
         swtpmSocketPath: String? = nil,
         cameraUSBIPPort: Int? = nil,
+        macFilesWebDAVPort: Int? = nil,
         displayWidth: Int,
         displayHeight: Int
     ) {
@@ -69,6 +71,7 @@ public struct QEMURuntimeEndpoints: Codable, Equatable, Sendable {
         self.agentExecTCPPort = agentExecTCPPort
         self.swtpmSocketPath = swtpmSocketPath
         self.cameraUSBIPPort = cameraUSBIPPort
+        self.macFilesWebDAVPort = macFilesWebDAVPort
         self.displayWidth = displayWidth
         self.displayHeight = displayHeight
     }
@@ -91,18 +94,27 @@ public final class QEMUHVFBackend: @unchecked Sendable {
     public private(set) var coherenceTCPPort: Int = 0
     public private(set) var agentExecTCPPort: Int = 0
     public private(set) var cameraUSBIPPort: Int = 0
+    public private(set) var macFilesWebDAVPort: Int = 0
 
     public var onRunning: (@Sendable () -> Void)?
     public var onTerminated: (@Sendable (_ status: Int32, _ stderrText: String) -> Void)?
 
     public var qemuProcessID: Int32? {
-        guard let proc = qemuProcess, proc.isRunning else { return nil }
-        return proc.processIdentifier
+        if let proc = qemuProcess, proc.isRunning {
+            return proc.processIdentifier
+        }
+        if let pid = adoptedPID, Darwin.kill(pid, 0) == 0 {
+            return pid
+        }
+        return nil
     }
 
     private var qemuProcess: Process?
     private var swtpmProcess: Process?
+    private var adoptedPID: Int32?
+    private var adoptedExitSource: DispatchSourceProcess?
     private let cameraServer = MacCameraUSBIPServer()
+    private let macFilesServer = MacSharedFolderServer()
     private let qmpLock = NSLock()
     private var stderrBuffer = Data()
     private let stderrLock = NSLock()
@@ -263,6 +275,17 @@ public final class QEMUHVFBackend: @unchecked Sendable {
             self.cameraUSBIPPort = 0
         }
 
+        if config.enableMacFilesSharing || !config.sharedFolders.isEmpty {
+            self.macFilesWebDAVPort = (try? macFilesServer.start(
+                preferredPort: 29545,
+                enableMacFiles: config.enableMacFilesSharing,
+                customShares: config.sharedFolders
+            )) ?? 0
+        } else {
+            macFilesServer.stop()
+            self.macFilesWebDAVPort = 0
+        }
+
         let pflashSize: Int64 = 67_108_864
         let codePath = try ensurePFlashCode(source: firmware.code, expectedBytes: pflashSize)
         let varsURL = VMBundleStore.qemuEFIVarsURL(in: bundleURL)
@@ -288,39 +311,31 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         proc.executableURL = qemuURL
         proc.arguments = args
 
-        let errPipe = Pipe()
-        proc.standardError = errPipe
+        let stderrURL = runtimeDirURL.appendingPathComponent("qemu-stderr.log")
+        fm.createFile(atPath: stderrURL.path, contents: nil)
+        let stderrHandle = try? FileHandle(forWritingTo: stderrURL)
+        proc.standardError = stderrHandle ?? FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
 
-        stderrLock.lock()
-        stderrBuffer.removeAll(keepingCapacity: false)
-        stderrLock.unlock()
-
-        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty, let self else { return }
-            self.stderrLock.lock()
-            if self.stderrBuffer.count < 64 * 1024 {
-                self.stderrBuffer.append(chunk)
-            }
-            self.stderrLock.unlock()
-        }
+        adoptedExitSource?.cancel()
+        adoptedExitSource = nil
+        adoptedPID = nil
 
         isStoppingIntentionally = false
         proc.terminationHandler = { [weak self] finished in
-            errPipe.fileHandleForReading.readabilityHandler = nil
             guard let self else { return }
             self.stopSwtpmDaemon()
-            self.stderrLock.lock()
-            let errText = String(decoding: self.stderrBuffer, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            self.stderrLock.unlock()
+            let rawErr = (try? Data(contentsOf: stderrURL).suffix(64 * 1024)) ?? Data()
+            let errText = String(decoding: rawErr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             let code = self.isStoppingIntentionally ? 0 : finished.terminationStatus
             self.onTerminated?(code, errText)
         }
 
         do {
             try proc.run()
+            try? stderrHandle?.close()
         } catch {
+            try? stderrHandle?.close()
             stopSwtpmDaemon()
             throw error
         }
@@ -407,9 +422,74 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         try sendQMPCommand(execute: "system_reset")
     }
 
+    /// Reattaches this backend to an already-running QEMU HVF process from `endpoints.json`
+    /// so restarting `AkronDesktop` never interrupts live VMs.
+    @discardableResult
+    public func attachToExistingRuntime(_ endpoints: QEMURuntimeEndpoints) -> Bool {
+        let pid = endpoints.pid
+        guard pid > 0, Darwin.kill(pid, 0) == 0, Self.isQMPAlive(for: config.id) else {
+            return false
+        }
+
+        adoptedExitSource?.cancel()
+        adoptedExitSource = nil
+        self.adoptedPID = pid
+        self.coherenceTCPPort = endpoints.coherenceTCPPort
+        self.agentExecTCPPort = endpoints.agentExecTCPPort
+        self.isStoppingIntentionally = false
+
+        if config.enableCamera {
+            self.cameraUSBIPPort = (try? cameraServer.start(preferredPort: 3240, preferredDeviceID: config.preferredCameraUniqueID)) ?? 0
+        } else {
+            cameraServer.stop()
+            self.cameraUSBIPPort = 0
+        }
+
+        if config.enableMacFilesSharing || !config.sharedFolders.isEmpty {
+            self.macFilesWebDAVPort = (try? macFilesServer.start(
+                preferredPort: 29545,
+                enableMacFiles: config.enableMacFilesSharing,
+                customShares: config.sharedFolders
+            )) ?? 0
+        } else {
+            macFilesServer.stop()
+            self.macFilesWebDAVPort = 0
+        }
+
+        writeEndpointsMetadata(pid: pid, hasTPM: endpoints.swtpmSocketPath != nil)
+
+        let source = DispatchSource.makeProcessSource(
+            identifier: pid,
+            eventMask: .exit,
+            queue: .global(qos: .userInitiated)
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.adoptedExitSource?.cancel()
+            self.adoptedExitSource = nil
+            self.adoptedPID = nil
+            self.stopSwtpmDaemon()
+            self.onTerminated?(0, "")
+        }
+        source.resume()
+        self.adoptedExitSource = source
+
+        if Darwin.kill(pid, 0) != 0 {
+            source.cancel()
+            self.adoptedExitSource = nil
+            self.adoptedPID = nil
+            stopSwtpmDaemon()
+            return false
+        }
+        return true
+    }
+
     public func forceStop() {
+        adoptedExitSource?.cancel()
+        adoptedExitSource = nil
         isStoppingIntentionally = true
         _ = try? sendQMPCommand(execute: "quit")
+
         if let proc = qemuProcess, proc.isRunning {
             let deadline = Date().addingTimeInterval(2.5)
             while proc.isRunning && Date() < deadline {
@@ -417,9 +497,36 @@ public final class QEMUHVFBackend: @unchecked Sendable {
             }
             if proc.isRunning {
                 proc.terminate()
+                let termDeadline = Date().addingTimeInterval(0.6)
+                while proc.isRunning && Date() < termDeadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if proc.isRunning {
+                    _ = Darwin.kill(proc.processIdentifier, SIGKILL)
+                }
             }
+            stopSwtpmDaemon()
+        } else if let pid = adoptedPID {
+            let deadline = Date().addingTimeInterval(2.0)
+            while Darwin.kill(pid, 0) == 0 && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if Darwin.kill(pid, 0) == 0 {
+                _ = Darwin.kill(pid, SIGTERM)
+                let termDeadline = Date().addingTimeInterval(0.6)
+                while Darwin.kill(pid, 0) == 0 && Date() < termDeadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if Darwin.kill(pid, 0) == 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
+            adoptedPID = nil
+            stopSwtpmDaemon()
+            onTerminated?(0, "")
+        } else {
+            stopSwtpmDaemon()
         }
-        stopSwtpmDaemon()
     }
 
     public func attachUSBHostDevice(_ device: USBPassthroughFilter) throws {
@@ -446,6 +553,10 @@ public final class QEMUHVFBackend: @unchecked Sendable {
 
     public func sendSpaceKey() throws {
         try sendKeyCombo(["spc"])
+    }
+
+    public func sendAudioMuteKey() {
+        try? sendKeyCombo(["audiomute"])
     }
 
     public func sendKeyCombo(_ qcodes: [String]) throws {
@@ -592,10 +703,14 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         let primaryDiskURL = VMBundleStore.diskURL(in: bundleURL)
         let primaryDiskPath = primaryDiskURL.path
 
+        let machineSpec = config.osFamily.isWindows
+            ? "virt,highmem=on,gic-version=max"
+            : "virt,acpi=off,highmem=on,gic-version=max"
+
         var args: [String] = [
             "-accel", "hvf",
             "-cpu", "host,pauth=off",
-            "-M", "virt,highmem=on,gic-version=max",
+            "-M", machineSpec,
             "-smp", "\(max(1, config.cpuCount))",
             "-m", "\(max(512, config.memoryMB))M",
             "-rtc", (config.osFamily.isWindows ? "base=localtime" : "base=utc"),
@@ -1113,9 +1228,57 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         cameraServer.switchCamera(deviceUniqueID: uniqueID)
     }
 
+    public func updateSharedFolders(enableMacFiles: Bool, customShares: [SharedFolderConfig]) {
+        if enableMacFiles || !customShares.isEmpty {
+            if macFilesWebDAVPort > 0 {
+                macFilesServer.updateConfiguration(enableMacFiles: enableMacFiles, customShares: customShares)
+            } else {
+                self.macFilesWebDAVPort = (try? macFilesServer.start(
+                    preferredPort: 29545,
+                    enableMacFiles: enableMacFiles,
+                    customShares: customShares
+                )) ?? 0
+            }
+        } else {
+            macFilesServer.stop()
+            self.macFilesWebDAVPort = 0
+        }
+        if let pid = qemuProcessID {
+            writeEndpointsMetadata(pid: pid, hasTPM: swtpmProcess != nil)
+        }
+    }
+
+    public func notifyGuestAgent(_ command: CoherenceHostCommand) {
+        let port = agentExecTCPPort > 0 ? agentExecTCPPort : coherenceTCPPort
+        guard port > 0, let lineData = try? command.encodedJSONLine() else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return }
+            defer { Darwin.close(fd) }
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = UInt16(port).bigEndian
+            addr.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+            let conn = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard conn == 0 else { return }
+            _ = lineData.withUnsafeBytes { raw in
+                Darwin.send(fd, raw.baseAddress!, lineData.count, 0)
+            }
+        }
+    }
+
     private func stopSwtpmDaemon() {
         cameraServer.stop()
         cameraUSBIPPort = 0
+        macFilesServer.stop()
+        macFilesWebDAVPort = 0
         if let proc = swtpmProcess, proc.isRunning {
             proc.terminate()
         }
@@ -1133,6 +1296,7 @@ public final class QEMUHVFBackend: @unchecked Sendable {
             agentExecTCPPort: agentExecTCPPort,
             swtpmSocketPath: hasTPM ? swtpmSocketURL.path : nil,
             cameraUSBIPPort: cameraUSBIPPort > 0 ? cameraUSBIPPort : nil,
+            macFilesWebDAVPort: macFilesWebDAVPort > 0 ? macFilesWebDAVPort : nil,
             displayWidth: max(1024, config.display.width),
             displayHeight: max(768, config.display.height)
         )

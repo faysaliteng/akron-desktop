@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import Testing
+import Virtualization
 @testable import AkronCore
 
 @Suite("Production Systems: 14+ OS Catalog, TPM 2.0, USB, Metal Coherence Math, MCP & OTA Updater")
@@ -421,5 +422,163 @@ struct ProductionSystemsTests {
         ).joined(separator: " ")
         #expect(args.contains("hda-micro,audiodev=snd0"))
         #expect(args.contains("virtio-rng-pci"))
+    }
+
+    @Test("MacSharedFolderServer supports OPTIONS, PROPFIND, PUT, GET, LOCK/UNLOCK, MOVE, DELETE & readOnly enforcement")
+    func macSharedFolderServerWebDAV() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let rwDir = dir.appendingPathComponent("WorkShare", isDirectory: true)
+        let roDir = dir.appendingPathComponent("ReadOnlyShare", isDirectory: true)
+        try FileManager.default.createDirectory(at: rwDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        try Data("hello ro".utf8).write(to: roDir.appendingPathComponent("readme.txt"))
+
+        let server = MacSharedFolderServer()
+        let port = try server.start(
+            preferredPort: 0,
+            enableMacFiles: false,
+            customShares: [
+                SharedFolderConfig(hostPath: rwDir.path, name: "Work", readOnly: false),
+                SharedFolderConfig(hostPath: roDir.path, name: "RO", readOnly: true)
+            ]
+        )
+        defer { server.stop() }
+
+        func webdav(_ method: String, _ path: String, headers: [String: String] = [:], body: Data = Data()) throws -> (status: Int, headers: String, body: Data) {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            #expect(fd >= 0)
+            defer { Darwin.close(fd) }
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = UInt16(port).bigEndian
+            addr.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+            let cr = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            #expect(cr == 0)
+
+            var rawReq = "\(method) \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\nContent-Length: \(body.count)\r\n"
+            for (k, v) in headers {
+                rawReq += "\(k): \(v)\r\n"
+            }
+            rawReq += "\r\n"
+            var fullReq = Data(rawReq.utf8)
+            fullReq.append(body)
+            fullReq.withUnsafeBytes { raw in
+                _ = Darwin.send(fd, raw.baseAddress!, fullReq.count, 0)
+            }
+
+            var resp = Data()
+            var buf = [UInt8](repeating: 0, count: 16_384)
+            while true {
+                let n = Darwin.recv(fd, &buf, buf.count, 0)
+                if n <= 0 { break }
+                resp.append(buf, count: n)
+            }
+            let sep = try #require(resp.range(of: Data([0x0D, 0x0A, 0x0D, 0x0A])))
+            let hdrText = String(decoding: resp[..<sep.lowerBound], as: UTF8.self)
+            let statusLine = hdrText.components(separatedBy: "\r\n").first ?? ""
+            let statusCode = Int(statusLine.split(separator: " ").dropFirst().first ?? "0") ?? 0
+            return (statusCode, hdrText, resp.subdata(in: sep.upperBound..<resp.count))
+        }
+
+        // 1. OPTIONS
+        let opt = try webdav("OPTIONS", "/DavWWWRoot/")
+        #expect(opt.status == 200)
+        #expect(opt.headers.contains("MS-Author-Via: DAV"))
+
+        // 2. PROPFIND virtual root & subdirectory
+        let propRoot = try webdav("PROPFIND", "/DavWWWRoot/", headers: ["Depth": "1"])
+        #expect(propRoot.status == 207)
+        let rootXML = String(decoding: propRoot.body, as: UTF8.self)
+        #expect(rootXML.contains("/DavWWWRoot/Work/"))
+        #expect(rootXML.contains("/DavWWWRoot/RO/"))
+
+        let propRO = try webdav("PROPFIND", "/DavWWWRoot/RO/", headers: ["Depth": "1"])
+        #expect(propRO.status == 207)
+        #expect(String(decoding: propRO.body, as: UTF8.self).contains("/DavWWWRoot/RO/readme.txt"))
+
+        // 3. PUT + GET
+        let payload = Data("Akron WebDAV payload 123".utf8)
+        let put = try webdav("PUT", "/DavWWWRoot/Work/note%201.txt", body: payload)
+        #expect(put.status == 201)
+        let get = try webdav("GET", "/DavWWWRoot/Work/note%201.txt")
+        #expect(get.status == 200)
+        #expect(get.body == payload)
+
+        // 4. LOCK / UNLOCK
+        let lock = try webdav("LOCK", "/DavWWWRoot/Work/note%201.txt")
+        #expect(lock.status == 200)
+        #expect(lock.headers.contains("Lock-Token:"))
+        let unlock = try webdav("UNLOCK", "/DavWWWRoot/Work/note%201.txt")
+        #expect(unlock.status == 204)
+
+        // 5. MOVE + DELETE
+        let mv = try webdav("MOVE", "/DavWWWRoot/Work/note%201.txt", headers: ["Destination": "http://10.0.2.2:\(port)/DavWWWRoot/Work/renamed.txt"])
+        #expect(mv.status == 201)
+        let getMoved = try webdav("GET", "/DavWWWRoot/Work/renamed.txt")
+        #expect(getMoved.body == payload)
+
+        let del = try webdav("DELETE", "/DavWWWRoot/Work/renamed.txt")
+        #expect(del.status == 204)
+        let getDeleted = try webdav("GET", "/DavWWWRoot/Work/renamed.txt")
+        #expect(getDeleted.status == 404)
+
+        // 6. Read-only share rejects PUT/DELETE with 403 Forbidden
+        let roPut = try webdav("PUT", "/DavWWWRoot/RO/hack.txt", body: Data("nope".utf8))
+        #expect(roPut.status == 403)
+        let roDel = try webdav("DELETE", "/DavWWWRoot/RO/readme.txt")
+        #expect(roDel.status == 403)
+    }
+
+    @Test("VMConfigurationBuilder exposes VirtioFS akron-share on Alpine/Linux and VMController shuts down cleanly")
+    @MainActor
+    func alpineVirtioFSAndControllerLifecycle() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = VMBundleStore(rootDirectory: dir)
+        let cfg = VMConfig(name: "Alpine Test", osFamily: .alpine, cpuCount: 2, memoryMB: 2048, diskSizeGB: 16, enableMacFilesSharing: true)
+        let rec = try store.createVM(config: cfg)
+
+        let vzConfig = try VMConfigurationBuilder.build(config: rec.config, bundleURL: rec.bundleURL, validate: false)
+        let hasAkronShare = vzConfig.directorySharingDevices.contains { ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag == "akron-share" }
+        #expect(hasAkronShare)
+        #expect(VMConfig(name: "Kali", osFamily: .kaliLinux).resolvedHypervisorEngine == .qemuHVF)
+        #expect(VMConfig(name: "Alpine", osFamily: .alpine).resolvedHypervisorEngine == .appleVirtualization)
+
+        let kaliQemu = QEMUHVFBackend(config: VMConfig(name: "Kali", osFamily: .kaliLinux), bundleURL: rec.bundleURL)
+        let kaliArgs = kaliQemu.buildArguments(
+            codePath: "/tmp/code.fd",
+            varsPath: "/tmp/vars.fd",
+            consoleLogPath: "/tmp/console.log",
+            bootOnceFromISO: false,
+            incomingMigrationPath: nil,
+            enableHostAudio: false
+        )
+        #expect(kaliArgs.contains("virt,acpi=off,highmem=on,gic-version=max"))
+
+        let winQemu = QEMUHVFBackend(config: VMConfig(name: "Win11", osFamily: .windows11), bundleURL: rec.bundleURL)
+        let winArgs = winQemu.buildArguments(
+            codePath: "/tmp/code.fd",
+            varsPath: "/tmp/vars.fd",
+            consoleLogPath: "/tmp/console.log",
+            bootOnceFromISO: false,
+            incomingMigrationPath: nil,
+            enableHostAudio: false
+        )
+        #expect(winArgs.contains("virt,highmem=on,gic-version=max"))
+
+        let ctrl = VMController(record: rec, store: store)
+        #expect(ctrl.runtimeState == .stopped)
+        ctrl.requestGracefulStop()
+        #expect(ctrl.runtimeState == .stopped)
+        ctrl.toggleRuntimeAudioOutput()
+        #expect(ctrl.isRuntimeAudioOutputMuted == true)
+        #expect(ctrl.record.config.enableAudioOutput == false)
     }
 }

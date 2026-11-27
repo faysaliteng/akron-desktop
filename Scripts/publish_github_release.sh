@@ -55,8 +55,10 @@ Native macOS Virtual Machine Suite powered by **Apple Metal**, **Virtualization.
 - **Unified Emerald-Green Carbon-Fiber UI** across Control Center, Console, 14+ OS Gallery, Hardware Configurator, and Settings (\`⌘,\`)
 - **Apple Metal 120 Hz Display Pipeline** (\`MTKView\`) with shared-memory BGRA uploads and Retina sharpness shaders
 - **Hardware TPM 2.0 (\`swtpm\`)** & **Live Physical USB 3.0 Passthrough** (\`usb-host\`)
-- **Akron Coherence Mode (\`⌃⌘C\`)** with DWM shadowless bounds, exact reversible scaling, AVF Linux/macOS support, and Guest Tools v2.1.0
+- **Akron Coherence Mode (\`⌃⌘C\`)** with DWM shadowless bounds, exact reversible scaling, AVF Linux/macOS support, and Guest Tools v2.2.0
+- **Zero-Dependency Mac Files WebDAV Server** (\`MacSharedFolderServer\`) + **VirtioFS** auto-sharing across Windows 11 & Linux
 - **Native M-Series Mac Camera & Duplex Mic** via on-demand AVFoundation USB/IP UVC 1.1 bridge + \`hda-micro\` + \`virtio-rng\`
+- **1-Click Kali Linux & Windows 11 HVF Support** with live QEMU session reattachment and deterministic shutdown watchdogs
 - **Built-in MCP Server** (\`akronctl mcp-serve\`) with 13 VM, screenshot, GUI automation, and zero-SSH guest execution tools
 - **Native OTA Auto-Updater** with SHA-256 + Apple codesign verification
 

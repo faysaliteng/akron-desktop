@@ -157,7 +157,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         ],
         autoCheckForUpdates: Bool = true,
         lastUpdateCheckAt: Date? = nil,
-        githubReleaseRepo: String = "akronlogic/akron-desktop",
+        githubReleaseRepo: String = "faysaliteng/akron-desktop",
         autoUpdateGuestTools: Bool = true
     ) {
         self.defaultVMDirectory = defaultVMDirectory
@@ -211,7 +211,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.projects = try c.decodeIfPresent([VMProject].self, forKey: .projects) ?? def.projects
         self.autoCheckForUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckForUpdates) ?? def.autoCheckForUpdates
         self.lastUpdateCheckAt = try c.decodeIfPresent(Date.self, forKey: .lastUpdateCheckAt)
-        self.githubReleaseRepo = try c.decodeIfPresent(String.self, forKey: .githubReleaseRepo) ?? def.githubReleaseRepo
+        let decodedRepo = try c.decodeIfPresent(String.self, forKey: .githubReleaseRepo) ?? def.githubReleaseRepo
+        self.githubReleaseRepo = (decodedRepo == "akronlogic/akron-desktop") ? "faysaliteng/akron-desktop" : decodedRepo
         self.autoUpdateGuestTools = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateGuestTools) ?? def.autoUpdateGuestTools
     }
 

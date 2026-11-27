@@ -27,11 +27,14 @@ public final class VMController: NSObject, ObservableObject {
     @Published public var lastErrorMessage: String?
 
     public weak var attachedAVFView: NSView?
+    public var onDidBecomeInactive: (@MainActor (UUID) -> Void)?
 
     private let store: VMBundleStore
     private let vmQueue: DispatchQueue
     private var hotpluggedDevices: [URL: AnyObject] = [:]
     private var telemetryTask: Task<Void, Never>?
+    private var gracefulStopWatchdogTask: Task<Void, Never>?
+    private var avfForceStopFallbackTask: Task<Void, Never>?
     private var prevCPUTimeNS: UInt64 = 0
     private var prevCPUSampleDate: Date?
 
@@ -42,6 +45,51 @@ public final class VMController: NSObject, ObservableObject {
         self.vmQueue = DispatchQueue(label: "com.akron.vm.\(record.id.uuidString)", qos: .userInteractive)
         self.thumbnailImage = Self.loadThumbnail(in: record.bundleURL)
         super.init()
+        reattachIfRunning()
+    }
+
+    private func reattachIfRunning() {
+        guard record.config.resolvedHypervisorEngine == .qemuHVF,
+              let endpoints = QEMUHVFBackend.loadEndpoints(for: record.id) else {
+            return
+        }
+        let backend = QEMUHVFBackend(config: record.config, bundleURL: record.bundleURL)
+        backend.onTerminated = { [weak self] status, stderrText in
+            Task { @MainActor in
+                guard let self, self.qemuBackend === backend else { return }
+                self.finalizeQEMUTermination(status: status, stderrText: stderrText)
+            }
+        }
+        if backend.attachToExistingRuntime(endpoints) {
+            self.qemuBackend = backend
+            self.virtualMachine = nil
+            self.runtimeAttachedUSB = record.config.usbPassthroughDevices
+            self.runtimeState = .running
+            self.startTelemetryLoop()
+        }
+    }
+
+    private func finalizeQEMUTermination(status: Int32, stderrText: String) {
+        gracefulStopWatchdogTask?.cancel()
+        gracefulStopWatchdogTask = nil
+        stopTelemetryLoop()
+        qemuBackend = nil
+        attachedRuntimeISOs = []
+        hotpluggedDevices = [:]
+        if let reloaded = try? store.reloadRecord(at: record.bundleURL) {
+            record = reloaded
+        }
+        if runtimeState == .saving {
+            return
+        }
+        if status != 0 {
+            let msg = stderrText.isEmpty ? "QEMU HVF exited with status \(status)." : stderrText
+            lastErrorMessage = msg
+            runtimeState = .error(msg)
+        } else {
+            runtimeState = record.hasSavedState ? .suspended : .stopped
+        }
+        onDidBecomeInactive?(record.id)
     }
 
     public func refreshRecord(_ updated: VMRecord) {
@@ -160,23 +208,7 @@ public final class VMController: NSObject, ObservableObject {
         backend.onTerminated = { [weak self] status, stderrText in
             Task { @MainActor in
                 guard let self, self.qemuBackend === backend else { return }
-                self.stopTelemetryLoop()
-                self.qemuBackend = nil
-                self.attachedRuntimeISOs = []
-                self.hotpluggedDevices = [:]
-                if let reloaded = try? self.store.reloadRecord(at: self.record.bundleURL) {
-                    self.record = reloaded
-                }
-                if self.runtimeState == .saving {
-                    return
-                }
-                if status != 0 {
-                    let msg = stderrText.isEmpty ? "QEMU HVF exited with status \(status)." : stderrText
-                    self.lastErrorMessage = msg
-                    self.runtimeState = .error(msg)
-                } else {
-                    self.runtimeState = self.record.hasSavedState ? .suspended : .stopped
-                }
+                self.finalizeQEMUTermination(status: status, stderrText: stderrText)
             }
         }
 
@@ -335,7 +367,10 @@ public final class VMController: NSObject, ObservableObject {
             let vzConfig = try VMConfigurationBuilder.build(config: record.config, bundleURL: record.bundleURL)
             try vzConfig.validateSaveRestoreSupport()
         } catch {
-            lastErrorMessage = "Suspend unavailable for this configuration: \(error.localizedDescription)"
+            // Virtualization.framework disallows saving state when VirtioFS/audio/serial are attached;
+            // fall back cleanly to in-memory Pause so Suspend never appears broken on Linux/macOS VMs.
+            lastErrorMessage = nil
+            pause()
             return
         }
 
@@ -390,40 +425,93 @@ public final class VMController: NSObject, ObservableObject {
         }
     }
 
-    public func requestGracefulStop() {
-        if let backend = qemuBackend, runtimeState == .running || runtimeState == .paused {
+    public func requestGracefulStop(gracefulTimeoutSeconds: Double = 4.5) {
+        if runtimeState == .stopping {
+            forceStop()
+            return
+        }
+        guard runtimeState.isActive else { return }
+
+        let wasPaused = (runtimeState == .paused)
+        gracefulStopWatchdogTask?.cancel()
+        gracefulStopWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0.5, gracefulTimeoutSeconds) * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.runtimeState == .stopping else { return }
+            self.forceStop()
+        }
+
+        if let backend = qemuBackend {
+            if wasPaused {
+                try? backend.resume()
+            }
             try? captureThumbnailFromQEMU()
             runtimeState = .stopping
+            let osFamily = record.config.osFamily
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                if osFamily.isWindows {
+                    backend.notifyGuestAgent(
+                        CoherenceHostCommand(cmd: "exec", id: "shutdown", command: "shutdown.exe /s /t 0 /f", shell: "cmd")
+                    )
+                } else if osFamily.isLinux {
+                    backend.notifyGuestAgent(
+                        CoherenceHostCommand(cmd: "exec", id: "shutdown", command: "sudo -n poweroff || poweroff", shell: "sh")
+                    )
+                }
                 do {
                     try backend.requestGracefulStop()
                 } catch {
                     Task { @MainActor in
-                        self?.lastErrorMessage = error.localizedDescription
-                        self?.runtimeState = .running
+                        self?.forceStop()
                     }
                 }
             }
             return
         }
-        guard let vm = virtualMachine, runtimeState == .running || runtimeState == .paused else { return }
+
+        guard let vm = virtualMachine else {
+            gracefulStopWatchdogTask?.cancel()
+            gracefulStopWatchdogTask = nil
+            runtimeState = .stopped
+            onDidBecomeInactive?(record.id)
+            return
+        }
+
         saveAVFThumbnailIfAvailable()
         runtimeState = .stopping
         let vmBox = UnsafeSendableBox(value: vm)
         vmQueue.async { [weak self] in
-            do {
-                try vmBox.value.requestStop()
-            } catch {
-                Task { @MainActor in
-                    self?.lastErrorMessage = error.localizedDescription
-                    self?.runtimeState = .running
+            let attemptStop: () -> Void = {
+                guard vmBox.value.canRequestStop else {
+                    Task { @MainActor in
+                        self?.forceStop()
+                    }
+                    return
                 }
+                do {
+                    try vmBox.value.requestStop()
+                } catch {
+                    Task { @MainActor in
+                        self?.forceStop()
+                    }
+                }
+            }
+            if wasPaused {
+                vmBox.value.resume { _ in
+                    attemptStop()
+                }
+            } else {
+                attemptStop()
             }
         }
     }
 
     public func forceStop() {
+        gracefulStopWatchdogTask?.cancel()
+        gracefulStopWatchdogTask = nil
+        avfForceStopFallbackTask?.cancel()
+        avfForceStopFallbackTask = nil
         stopTelemetryLoop()
+
         if let backend = qemuBackend {
             try? captureThumbnailFromQEMU()
             runtimeState = .stopping
@@ -439,39 +527,64 @@ public final class VMController: NSObject, ObservableObject {
                         self.record = reloaded
                     }
                     self.runtimeState = .stopped
+                    self.onDidBecomeInactive?(self.record.id)
                 }
             }
             return
         }
+
         guard let vm = virtualMachine else {
             store.clearSavedState(in: record.bundleURL)
             if let reloaded = try? store.reloadRecord(at: record.bundleURL) {
                 record = reloaded
             }
             runtimeState = .stopped
+            onDidBecomeInactive?(record.id)
             return
         }
+
         saveAVFThumbnailIfAvailable()
         runtimeState = .stopping
         let vmBox = UnsafeSendableBox(value: vm)
+        avfForceStopFallbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.finalizeAVFStopped(error: nil)
+        }
+
         vmQueue.async { [weak self] in
+            guard vmBox.value.canStop else {
+                Task { @MainActor in
+                    self?.finalizeAVFStopped(error: nil)
+                }
+                return
+            }
             vmBox.value.stop { error in
                 Task { @MainActor in
-                    guard let self else { return }
-                    if let error {
-                        self.lastErrorMessage = error.localizedDescription
-                    }
-                    self.virtualMachine = nil
-                    self.attachedRuntimeISOs = []
-                    self.hotpluggedDevices = [:]
-                    self.store.clearSavedState(in: self.record.bundleURL)
-                    if let reloaded = try? self.store.reloadRecord(at: self.record.bundleURL) {
-                        self.record = reloaded
-                    }
-                    self.runtimeState = .stopped
+                    self?.finalizeAVFStopped(error: error)
                 }
             }
         }
+    }
+
+    private func finalizeAVFStopped(error: Error?) {
+        gracefulStopWatchdogTask?.cancel()
+        gracefulStopWatchdogTask = nil
+        avfForceStopFallbackTask?.cancel()
+        avfForceStopFallbackTask = nil
+        guard virtualMachine != nil || runtimeState.isActive else { return }
+        if let error {
+            lastErrorMessage = error.localizedDescription
+        }
+        virtualMachine = nil
+        attachedRuntimeISOs = []
+        hotpluggedDevices = [:]
+        store.clearSavedState(in: record.bundleURL)
+        if let reloaded = try? store.reloadRecord(at: record.bundleURL) {
+            record = reloaded
+        }
+        runtimeState = .stopped
+        onDidBecomeInactive?(record.id)
     }
 
     public func resetEFINVRAM() throws {
@@ -494,10 +607,23 @@ public final class VMController: NSObject, ObservableObject {
 
     public func toggleRuntimeAudioOutput() {
         isRuntimeAudioOutputMuted.toggle()
+        qemuBackend?.sendAudioMuteKey()
+        var cfg = record.config
+        cfg.enableAudioOutput = !isRuntimeAudioOutputMuted
+        try? store.saveConfig(cfg, in: record.bundleURL)
+        if let reloaded = try? store.reloadRecord(at: record.bundleURL) {
+            record = reloaded
+        }
     }
 
     public func toggleRuntimeAudioInput() {
         isRuntimeAudioInputMuted.toggle()
+        var cfg = record.config
+        cfg.enableAudioInput = !isRuntimeAudioInputMuted
+        try? store.saveConfig(cfg, in: record.bundleURL)
+        if let reloaded = try? store.reloadRecord(at: record.bundleURL) {
+            record = reloaded
+        }
     }
 
     // MARK: - Display Screenshots, Thumbnails & Guest Keys
@@ -613,6 +739,23 @@ public final class VMController: NSObject, ObservableObject {
         qemuBackend?.switchHostCamera(uniqueID: uniqueID)
     }
 
+    public func updateSharedFolders(enableMacFiles: Bool, customShares: [SharedFolderConfig]) {
+        var cfg = record.config
+        cfg.enableMacFilesSharing = enableMacFiles
+        cfg.sharedFolders = customShares
+        try? store.saveConfig(cfg, in: record.bundleURL)
+        if let reloaded = try? store.reloadRecord(at: record.bundleURL) {
+            record = reloaded
+        }
+        if let backend = qemuBackend {
+            backend.updateSharedFolders(enableMacFiles: enableMacFiles, customShares: customShares)
+            let port = backend.macFilesWebDAVPort
+            if port > 0 {
+                backend.notifyGuestAgent(CoherenceHostCommand(cmd: "syncMacFiles", port: port))
+            }
+        }
+    }
+
     @discardableResult
     public func prepareAndMountGuestTools(downloadManager: ImageDownloadManager) async throws -> URL {
         if record.config.osFamily.isLinux {
@@ -626,6 +769,7 @@ public final class VMController: NSObject, ObservableObject {
                 && (isoData?.range(of: Data("DwmGetWindowAttribute".utf8)) != nil)
                 && (isoData?.range(of: Data(CoherenceProtocol.currentGuestAgentVersion.utf8)) != nil)
                 && (isoData?.range(of: Data("USBip".utf8)) != nil)
+                && (isoData?.range(of: Data("Sync-AkronMacFiles".utf8)) != nil)
             if !hasCurrentAgent {
                 _ = try UnattendedProvisioner.fetchAndBuildWindows11ARM64GuestToolsISO(destinationISO: guestToolsISO)
             }
@@ -918,6 +1062,10 @@ public final class VMController: NSObject, ObservableObject {
 extension VMController: VZVirtualMachineDelegate {
     nonisolated public func guestDidStop(_ virtualMachine: VZVirtualMachine) {
         Task { @MainActor in
+            self.gracefulStopWatchdogTask?.cancel()
+            self.gracefulStopWatchdogTask = nil
+            self.avfForceStopFallbackTask?.cancel()
+            self.avfForceStopFallbackTask = nil
             self.stopTelemetryLoop()
             self.virtualMachine = nil
             self.attachedRuntimeISOs = []
@@ -927,17 +1075,23 @@ extension VMController: VZVirtualMachineDelegate {
                 self.record = reloaded
             }
             self.runtimeState = .stopped
+            self.onDidBecomeInactive?(self.record.id)
         }
     }
 
     nonisolated public func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
         Task { @MainActor in
+            self.gracefulStopWatchdogTask?.cancel()
+            self.gracefulStopWatchdogTask = nil
+            self.avfForceStopFallbackTask?.cancel()
+            self.avfForceStopFallbackTask = nil
             self.stopTelemetryLoop()
             self.virtualMachine = nil
             self.attachedRuntimeISOs = []
             self.hotpluggedDevices = [:]
             self.lastErrorMessage = error.localizedDescription
             self.runtimeState = .error(error.localizedDescription)
+            self.onDidBecomeInactive?(self.record.id)
         }
     }
 }

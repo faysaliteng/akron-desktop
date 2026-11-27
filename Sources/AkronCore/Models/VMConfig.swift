@@ -656,15 +656,23 @@ public struct VMConfig: Codable, Identifiable, Equatable, Sendable {
     public var guestToolsVersion: String?
     public var enableCamera: Bool
     public var preferredCameraUniqueID: String?
+    public var enableMacFilesSharing: Bool
 
     public var resolvedHypervisorEngine: HypervisorEngine {
         if hypervisorEngine != .automatic {
             return hypervisorEngine
         }
-        if osFamily.isWindows || osFamily == .freeBSD || storageBus == .sata {
+        switch osFamily {
+        case .macOS, .ubuntuCloud, .alpine:
+            return storageBus == .sata ? .qemuHVF : .appleVirtualization
+        case .customLinux:
+            let hasISO = !(isoPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            return (hasISO || storageBus == .sata) ? .qemuHVF : .appleVirtualization
+        default:
+            // Windows 11/Server, Kali, Debian, Ubuntu Desktop/Server, Fedora, Arch, Rocky, Alma, openSUSE, FreeBSD
+            // use El Torito / isohybrid MBR installers and/or USB 3.0 / TPM 2.0 hardware best served by QEMU HVF.
             return .qemuHVF
         }
-        return .appleVirtualization
     }
 
     public var formattedMemory: String {
@@ -722,7 +730,8 @@ public struct VMConfig: Codable, Identifiable, Equatable, Sendable {
         usbPassthroughDevices: [USBPassthroughFilter] = [],
         guestToolsVersion: String? = nil,
         enableCamera: Bool = true,
-        preferredCameraUniqueID: String? = nil
+        preferredCameraUniqueID: String? = nil,
+        enableMacFilesSharing: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -786,6 +795,7 @@ public struct VMConfig: Codable, Identifiable, Equatable, Sendable {
         self.guestToolsVersion = guestToolsVersion
         self.enableCamera = enableCamera
         self.preferredCameraUniqueID = preferredCameraUniqueID
+        self.enableMacFilesSharing = enableMacFilesSharing
     }
 
     public init(from decoder: Decoder) throws {
@@ -857,6 +867,7 @@ public struct VMConfig: Codable, Identifiable, Equatable, Sendable {
         self.guestToolsVersion = try c.decodeIfPresent(String.self, forKey: .guestToolsVersion)
         self.enableCamera = try c.decodeIfPresent(Bool.self, forKey: .enableCamera) ?? true
         self.preferredCameraUniqueID = try c.decodeIfPresent(String.self, forKey: .preferredCameraUniqueID)
+        self.enableMacFilesSharing = try c.decodeIfPresent(Bool.self, forKey: .enableMacFilesSharing) ?? true
     }
 
     /// Returns true if hardware topology changed in a way that invalidates saved `state.vzsave`.

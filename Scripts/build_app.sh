@@ -243,6 +243,12 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <string>Akron Desktop shares your Mac camera with Windows and Linux virtual machines when Camera Passthrough is enabled.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Akron Desktop shares your Mac microphone with virtual machines when Audio Input is enabled.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Akron Desktop shares your Mac Desktop folder with virtual machines via Mac Files.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Akron Desktop shares your Mac Downloads folder with virtual machines via Mac Files.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Akron Desktop shares your Mac Documents folder with virtual machines via Mac Files.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSAppTransportSecurity</key>
