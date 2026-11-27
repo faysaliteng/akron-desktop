@@ -365,10 +365,6 @@ struct VMConsoleView: View {
             if !controller.runtimeState.isActive {
                 controller.start()
             }
-            if let backend = controller.qemuBackend, controller.runtimeState.isActive {
-                rfbClient.clipboardSyncEnabled = controller.record.config.enableClipboardSharing
-                rfbClient.connect(unixSocketPath: backend.vncSocketURL.path)
-            }
             refreshSerialLog()
         }
         .onDisappear {

@@ -685,6 +685,16 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         return pngData
     }
 
+    // MARK: - Linux Cold-Boot Helper
+
+    public static func isDiskUninitialized(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return true }
+        defer { try? handle.close() }
+        let header = handle.readData(ofLength: 4096)
+        guard header.count >= 512 else { return true }
+        return header.allSatisfy { $0 == 0 }
+    }
+
     // MARK: - QEMU Argument Builder
 
     public func buildArguments(
@@ -764,7 +774,7 @@ public final class QEMUHVFBackend: @unchecked Sendable {
 
         let trimmedPrimaryISO = config.isoPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let hasPrimaryISO = !trimmedPrimaryISO.isEmpty && FileManager.default.fileExists(atPath: trimmedPrimaryISO)
-        let preferCDFirst = hasPrimaryISO && (config.bootOrder == .cdFirst || bootOnceFromISO)
+        let preferCDFirst = hasPrimaryISO && (config.bootOrder == .cdFirst || bootOnceFromISO || Self.isDiskUninitialized(at: primaryDiskURL))
 
         let cacheMode: String
         switch config.diskCacheMode {

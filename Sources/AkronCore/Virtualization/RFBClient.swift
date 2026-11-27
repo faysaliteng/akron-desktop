@@ -18,6 +18,7 @@ public struct RFBFrameBufferData: Sendable {
 
 private final class RFBTransport: @unchecked Sendable {
     private var shouldRun = false
+    private var activeSocketPath = ""
     private let stateLock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.akron.rfb.io", qos: .userInteractive)
     private let sendQueue = DispatchQueue(label: "com.akron.rfb.send", qos: .userInteractive)
@@ -31,19 +32,28 @@ private final class RFBTransport: @unchecked Sendable {
     var onExtendedDesktopSupport: (@Sendable (_ supported: Bool, _ screenID: UInt32, _ flags: UInt32) -> Void)?
 
     func connect(unixSocketPath: String) {
+        stateLock.lock()
+        if shouldRun && activeSocketPath == unixSocketPath {
+            stateLock.unlock()
+            return
+        }
+        stateLock.unlock()
+
         disconnect()
         stateLock.lock()
         shouldRun = true
+        activeSocketPath = unixSocketPath
         stateLock.unlock()
 
         ioQueue.async { [weak self] in
-            self?.runLoop(socketPath: unixSocketPath)
+            self?.outerLoop(socketPath: unixSocketPath)
         }
     }
 
     func disconnect() {
         stateLock.lock()
         shouldRun = false
+        activeSocketPath = ""
         stateLock.unlock()
 
         fdLock.lock()
@@ -72,6 +82,15 @@ private final class RFBTransport: @unchecked Sendable {
         let val = shouldRun
         stateLock.unlock()
         return val
+    }
+
+    private func outerLoop(socketPath: String) {
+        while isRunning() {
+            runLoop(socketPath: socketPath)
+            if isRunning() {
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+        }
     }
 
     private func runLoop(socketPath: String) {

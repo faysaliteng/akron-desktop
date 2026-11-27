@@ -572,6 +572,7 @@ struct ProductionSystemsTests {
             enableHostAudio: false
         )
         #expect(winArgs.contains("virt,highmem=on,gic-version=max"))
+        #expect(QEMUHVFBackend.isDiskUninitialized(at: VMBundleStore.diskURL(in: rec.bundleURL)) == true)
 
         let ctrl = VMController(record: rec, store: store)
         #expect(ctrl.runtimeState == .stopped)

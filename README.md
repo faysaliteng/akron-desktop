@@ -1,15 +1,12 @@
 <p align="center">
-  <img src="docs/brand/akron-mark-3d.png" alt="Akron Desktop 3D Mark" width="120" />
-</p>
-<p align="center">
-  <img src="Resources/Brand/akron-desktop-lockup.svg" alt="Akron Desktop — Apple Silicon Virtualization by Akron Logic" width="520" />
+  <img src="docs/brand/akron-desktop-hero.png" alt="Akron Desktop — Apple Silicon Virtualization by Akron Logic" width="680" />
 </p>
 
 <p align="center">
   <a href="https://www.apple.com/mac/"><img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20(arm64)-0f172a?style=for-the-badge&logo=apple&logoColor=10b981" alt="macOS 14+ Apple Silicon" /></a>
   <a href="https://swift.org"><img src="https://img.shields.io/badge/Swift-5.10%2B-10b981?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 5.10+" /></a>
   <img src="https://img.shields.io/badge/Metal-120Hz%203D%20GPU-059669?style=for-the-badge" alt="Metal 120Hz 3D GPU" />
-  <img src="https://img.shields.io/badge/TPM%202.0-swtpm%20Win11%20Ready-0284c7?style=for-the-badge" alt="TPM 2.0 Ready" />
+  <img src="https://img.shields.io/badge/TPM%202.0-swtpm%20Win11%20Ready-059669?style=for-the-badge" alt="TPM 2.0 Ready" />
   <img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0%20(13%20Tools)-10b981?style=for-the-badge" alt="MCP Server" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=for-the-badge" alt="MIT License" /></a>
 </p>
@@ -58,9 +55,12 @@ GitHub Releases & Appcast XML update checker with semantic version comparison, `
 ![Auto Updater](docs/screenshots/07-auto-updater.png)
 
 ### 8. Native M-Series Mac Camera, Microphone & Apple Silicon Driver Suite
-Shares your M1/M2/M3/M4 built-in MacBook Camera, Continuity iPhone Camera, or external webcam into Windows 11 & Linux via an on-demand `AVFoundation` -> USB/IP UVC 1.1 High-Speed MJPEG bridge (`10.0.2.2:3240`), alongside full-duplex CoreAudio speaker + microphone (`hda-micro`), hardware entropy (`virtio-rng-pci`), and `akron-guest-tools.iso` (`v2.1.0` with WHLK-signed ARM64 USB/IP VHCI & all VirtIO drivers).
+Shares your M1/M2/M3/M4 built-in MacBook Camera, Continuity iPhone Camera, or external webcam into Windows 11 & Linux via an on-demand `AVFoundation` -> USB/IP UVC 1.1 High-Speed MJPEG bridge (`10.0.2.2:3240`), alongside full-duplex CoreAudio speaker + microphone (`hda-micro`), hardware entropy (`virtio-rng-pci`), native WebDAV **Mac Files** sharing (`MacSharedFolderServer`), and `akron-guest-tools.iso` (`v2.2.0` with WHLK-signed ARM64 USB/IP VHCI & all VirtIO drivers).
 
-![Windows 11 Live Mac Camera](docs/screenshots/08-windows11-mac-camera-live.png)
+### 9. Kali Linux 2026 & Multi-Distro ARM64 HVF Engine
+Boots `isohybrid` ARM64 Linux installers (Kali Linux, Ubuntu, Fedora, Debian, Arch) cleanly via QEMU + Apple HVF with automatic DeviceTree `virtio-gpu-pci` primary display routing and deterministic shutdown watchdogs.
+
+![Kali Linux ARM64 Graphical Installer](docs/screenshots/08-kali-linux-arm64-installer.png)
 
 ---
 
@@ -178,8 +178,8 @@ AKRONCTL="/Applications/Akron Desktop.app/Contents/MacOS/akronctl"
 
 ### Build, Test & DMG Installer
 ```bash
-# Run all 18 unit & integration tests (AkronCore + MCP + Coherence + Converters + AutoUpdater)
-swift test --disable-sandbox --enable-swift-testing
+# Run all 22 unit & integration tests across 3 suites (AkronCore + MCP + Coherence + Converters + AutoUpdater)
+SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift test --disable-sandbox --enable-swift-testing
 
 # Build & sign dist/Akron Desktop.app + akronctl
 ./Scripts/build_app.sh
