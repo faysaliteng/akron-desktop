@@ -108,19 +108,45 @@ final class AppState: ObservableObject {
     let coherenceManager = CoherenceManager()
     let autoUpdater = AutoUpdateManager()
     private var isBootstrappingPreferences = true
+    private var autoUpdateLoopTask: Task<Void, Never>?
 
     init(store: VMBundleStore = VMBundleStore()) {
         self.store = store
         self.hostCapabilities = HostCapabilities.current()
         self.preferences = store.loadPreferences()
         self.isBootstrappingPreferences = false
+        try? store.savePreferences(self.preferences)
         self.coherenceManager.bind(appState: self)
         SleepAssertionManager.shared.setPreventSleep(self.preferences.preventMacSleep)
         self.downloadManager.urlMirrorRules = self.preferences.urlMirrorRules
         reloadAll()
-        if self.preferences.autoCheckForUpdates {
-            autoUpdater.checkForUpdatesIfDue(lastChecked: self.preferences.lastUpdateCheckAt, repo: self.preferences.githubReleaseRepo)
+        startAutoUpdateLoopIfEnabled()
+    }
+
+    private func startAutoUpdateLoopIfEnabled() {
+        autoUpdateLoopTask?.cancel()
+        guard preferences.autoCheckForUpdates else { return }
+        autoUpdateLoopTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            while let self, !Task.isCancelled {
+                if self.preferences.autoCheckForUpdates {
+                    await self.autoUpdater.checkForUpdates(repo: self.preferences.githubReleaseRepo)
+                    self.preferences.lastUpdateCheckAt = Date()
+                    if case .updateAvailable(let info) = self.autoUpdater.state {
+                        await self.autoUpdater.downloadAndStageUpdate(info)
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 4 * 3600 * 1_000_000_000)
+            }
         }
+    }
+
+    /// Atomically replaces the app bundle with a verified update and relaunches with zero downtime for running QEMU VMs.
+    func performHotUpdateRelaunch(stagedAppURL: URL) throws {
+        try autoUpdater.installAndRelaunch(stagedAppURL: stagedAppURL)
+        coherenceManager.exitAllCoherence()
+        SleepAssertionManager.shared.setPreventSleep(false)
+        Foundation.exit(0)
     }
 
     private func persistPreferences() {

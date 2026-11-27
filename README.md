@@ -58,9 +58,11 @@ GitHub Releases & Appcast XML update checker with semantic version comparison, `
 Shares your M1/M2/M3/M4 built-in MacBook Camera, Continuity iPhone Camera, or external webcam into Windows 11 & Linux via an on-demand `AVFoundation` -> USB/IP UVC 1.1 High-Speed MJPEG bridge (`10.0.2.2:3240`), alongside full-duplex CoreAudio speaker + microphone (`hda-micro`), hardware entropy (`virtio-rng-pci`), native WebDAV **Mac Files** sharing (`MacSharedFolderServer`), and `akron-guest-tools.iso` (`v2.2.0` with WHLK-signed ARM64 USB/IP VHCI & all VirtIO drivers).
 
 ### 9. Kali Linux 2026 & Multi-Distro ARM64 HVF Engine
-Boots `isohybrid` ARM64 Linux installers (Kali Linux, Ubuntu, Fedora, Debian, Arch) cleanly via QEMU + Apple HVF with automatic DeviceTree `virtio-gpu-pci` primary display routing and deterministic shutdown watchdogs.
+Boots `isohybrid` ARM64 Linux installers (Kali Linux, Ubuntu, Fedora, Debian, Arch) cleanly via QEMU + Apple HVF with automatic DeviceTree `virtio-gpu-pci` primary display routing, cold-boot ISO priority, and deterministic shutdown watchdogs — verified end-to-end from Graphical Installer setup through installed Kali Xfce desktop login.
 
 ![Kali Linux ARM64 Graphical Installer](docs/screenshots/08-kali-linux-arm64-installer.png)
+
+![Kali Linux Desktop Login](docs/screenshots/09-kali-linux-desktop-login.png)
 
 ---
 
@@ -185,17 +187,21 @@ SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift test --dis
 ./Scripts/build_app.sh
 
 # Build universal installer DMG + ZIP + SHA256SUMS.txt + appcast.xml & install to /Applications
-./Scripts/package_dmg.sh 1.0.0
+./Scripts/package_dmg.sh 1.0.1
+
+# Check or apply GitHub Releases OTA update via CLI
+"/Applications/Akron Desktop.app/Contents/MacOS/akronctl" update --check
+"/Applications/Akron Desktop.app/Contents/MacOS/akronctl" update --apply
 
 # Create & publish GitHub Release (requires `gh auth login`)
-./Scripts/publish_github_release.sh
+./Scripts/publish_github_release.sh 1.0.1
 ```
 
 ---
 
 ## Comparison vs. Parallels Desktop & UTM
 
-| Feature | Akron Desktop v1.0.0 | Parallels Desktop | UTM |
+| Feature | Akron Desktop v1.0.1 | Parallels Desktop | UTM |
 |---|---|---|---|
 | **Native Apple `AVF` + QEMU `HVF` Hybrid** | Yes (1-click per-VM toggle) | Proprietary hypervisor | Separate QEMU / Apple modes |
 | **Apple Metal `120 Hz` Zero-Copy Display** | Yes (`MTKView` + MSL shader) | Proprietary Metal | SPICE / Cocoa view |

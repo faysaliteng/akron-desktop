@@ -852,6 +852,7 @@ struct AkronCLI {
 
     @MainActor
     private static func runUpdate(args: [String], store: VMBundleStore) async throws {
+        let shouldApply = args.contains("--apply")
         let prefs = store.loadPreferences()
         let mgr = AutoUpdateManager()
         print("Current version: v\(mgr.currentVersionString) • Checking GitHub Releases (\(prefs.githubReleaseRepo))...")
@@ -866,6 +867,24 @@ struct AkronCLI {
             }
             if let sha = info.expectedSHA256 {
                 print("SHA-256: \(sha)")
+            }
+            if shouldApply {
+                print("Downloading and verifying release archive...")
+                await mgr.downloadAndStageUpdate(info)
+                switch mgr.state {
+                case .readyToInstall(let stagedURL, let readyInfo):
+                    let targetApp = URL(fileURLWithPath: "/Applications/Akron Desktop.app")
+                    if stagedURL.pathExtension == "app" {
+                        try AutoUpdateManager.installStagedApp(stagedURL, into: targetApp)
+                        print("Updated /Applications/Akron Desktop.app to v\(readyInfo.version) (SHA-256 + codesign verified).")
+                    } else {
+                        print("Downloaded update package to: \(stagedURL.path)")
+                    }
+                case .error(let errMsg):
+                    throw CLIError.invalidArgument(errMsg)
+                default:
+                    break
+                }
             }
         case .error(let msg):
             print("Update check notice: \(msg)")
@@ -967,7 +986,7 @@ struct AkronCLI {
           resize <vm> <new-size-gb>            Grow a VM's sparse disk image
           delete <vm>                          Delete a VM bundle
           mcp-serve                            Start built-in MCP JSON-RPC 2.0 server over stdio
-          update [--check]                     Check GitHub Releases / Appcast for Akron Desktop OTA updates
+          update [--check | --apply]           Check or apply GitHub Releases / Appcast OTA updates
           usb-list                             List physical host USB 3.0 devices available for passthrough
           serve-mac-files [--port P]           Start standalone Mac Files WebDAV host server (127.0.0.1:29545)
         """)

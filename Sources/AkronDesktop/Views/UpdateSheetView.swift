@@ -187,8 +187,7 @@ struct UpdateSheetView: View {
             } else if case .readyToInstall(let stagedURL, _) = updater.state {
                 Button("Install & Relaunch") {
                     do {
-                        try updater.installAndRelaunch(stagedAppURL: stagedURL)
-                        NSApp.terminate(nil)
+                        try appState.performHotUpdateRelaunch(stagedAppURL: stagedURL)
                     } catch {
                         updater.state = .error(error.localizedDescription)
                     }

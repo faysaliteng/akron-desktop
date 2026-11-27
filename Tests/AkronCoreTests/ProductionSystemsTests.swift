@@ -221,7 +221,8 @@ struct ProductionSystemsTests {
           "name": "Akron Desktop v1.1.0",
           "body": "Metal 3D upgrade.\\n\(digest)  Akron-Desktop-v1.1.0-macOS-arm64.zip",
           "assets": [
-            { "name": "Akron-Desktop-v1.1.0-macOS-arm64.zip", "size": 123456, "browser_download_url": "https://example.com/Akron-Desktop-v1.1.0-macOS-arm64.zip" }
+            { "name": "Akron-Desktop-v1.1.0-macOS-arm64.zip", "size": 123456, "browser_download_url": "https://example.com/Akron-Desktop-v1.1.0-macOS-arm64.zip" },
+            { "name": "SHA256SUMS.txt", "size": 206, "browser_download_url": "https://example.com/SHA256SUMS.txt" }
           ]
         }
         """
@@ -229,6 +230,7 @@ struct ProductionSystemsTests {
         #expect(ghParsed.version == "1.1.0")
         #expect(ghParsed.expectedSHA256 == digest)
         #expect(ghParsed.downloadURL?.lastPathComponent == "Akron-Desktop-v1.1.0-macOS-arm64.zip")
+        #expect(ghParsed.sha256SumsURL?.lastPathComponent == "SHA256SUMS.txt")
 
         let appcastXML = """
         <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:akron="https://akronlogic.com/ns/appcast">

@@ -3,6 +3,81 @@ import SwiftUI
 import UniformTypeIdentifiers
 import AkronCore
 
+struct AutoUpdateBannerBar: View {
+    @ObservedObject var updater: AutoUpdateManager
+    let accent: Color
+    let onOpenSheet: () -> Void
+    let onHotRelaunch: (URL) -> Void
+
+    var body: some View {
+        switch updater.state {
+        case .updateAvailable(let info):
+            bannerContainer {
+                Image(systemName: "arrow.down.circle.fill")
+                    .foregroundStyle(AkronBrand.emeraldBright)
+                Text("Update Available: \(info.title) (\(info.tagName))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Button("Release Notes") { onOpenSheet() }
+                    .controlSize(.mini)
+                Button("Download & Verify") {
+                    Task { await updater.downloadAndStageUpdate(info) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(accent)
+                .controlSize(.mini)
+            }
+        case .downloading(_, let status):
+            bannerContainer {
+                ProgressView().controlSize(.small).tint(AkronBrand.emeraldBright)
+                Text(status)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.9))
+                Spacer()
+            }
+        case .verifying:
+            bannerContainer {
+                ProgressView().controlSize(.small).tint(AkronBrand.emeraldBright)
+                Text("Verifying GitHub Release SHA-256 & macOS code signature...")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.9))
+                Spacer()
+            }
+        case .readyToInstall(let stagedURL, let info):
+            bannerContainer {
+                Image(systemName: "checkmark.shield.fill")
+                    .foregroundStyle(AkronBrand.emeraldBright)
+                Text("Akron Desktop v\(info.version) downloaded & verified — ready to install")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Button("Details") { onOpenSheet() }
+                    .controlSize(.mini)
+                Button("Install & Relaunch") { onHotRelaunch(stagedURL) }
+                    .buttonStyle(.borderedProminent)
+                    .tint(accent)
+                    .controlSize(.mini)
+            }
+        default:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func bannerContainer<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 10) {
+            content()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(accent.opacity(0.14))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(accent.opacity(0.32)).frame(height: 1)
+        }
+    }
+}
+
 struct ControlCenterView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.openWindow) private var openWindow
@@ -506,6 +581,19 @@ struct ControlCenterView: View {
             .padding(.vertical, 12)
 
             Divider().overlay(Color.white.opacity(0.08))
+
+            AutoUpdateBannerBar(
+                updater: appState.autoUpdater,
+                accent: accent,
+                onOpenSheet: { appState.showUpdateSheet = true },
+                onHotRelaunch: { stagedURL in
+                    do {
+                        try appState.performHotUpdateRelaunch(stagedAppURL: stagedURL)
+                    } catch {
+                        appState.bannerError = error.localizedDescription
+                    }
+                }
+            )
 
             if appState.filteredVMs.isEmpty {
                 emptyStateView

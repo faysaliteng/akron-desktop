@@ -40,6 +40,7 @@ public struct UpdateReleaseInfo: Codable, Equatable, Sendable {
     public var notes: String
     public var publishedAt: String?
     public var downloadURL: URL?
+    public var sha256SumsURL: URL?
     public var expectedSHA256: String?
     public var assetSizeBytes: Int64?
 
@@ -50,6 +51,7 @@ public struct UpdateReleaseInfo: Codable, Equatable, Sendable {
         notes: String,
         publishedAt: String? = nil,
         downloadURL: URL? = nil,
+        sha256SumsURL: URL? = nil,
         expectedSHA256: String? = nil,
         assetSizeBytes: Int64? = nil
     ) {
@@ -59,6 +61,7 @@ public struct UpdateReleaseInfo: Codable, Equatable, Sendable {
         self.notes = notes
         self.publishedAt = publishedAt
         self.downloadURL = downloadURL
+        self.sha256SumsURL = sha256SumsURL
         self.expectedSHA256 = expectedSHA256
         self.assetSizeBytes = assetSizeBytes
     }
@@ -96,10 +99,23 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
     @Published public var state: UpdateCheckState = .idle
     @Published public var lastCheckedAt: Date?
 
-    public static let defaultCurrentVersion = "1.0.0"
+    public static let defaultCurrentVersion = "1.0.1"
 
     public var currentVersionString: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? Self.defaultCurrentVersion
+        if let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !ver.isEmpty {
+            return ver
+        }
+        if let exeURL = Bundle.main.executableURL {
+            let plistURL = exeURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Info.plist")
+            if let dict = NSDictionary(contentsOf: plistURL),
+               let ver = dict["CFBundleShortVersionString"] as? String, !ver.isEmpty {
+                return ver
+            }
+        }
+        return Self.defaultCurrentVersion
     }
 
     public func checkForUpdatesIfDue(lastChecked: Date?, repo: String) {
@@ -123,6 +139,8 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
             state = .upToDate(currentVersion: currentStr)
             return
         }
+        let effectiveAppcast = appcastFallbackURL
+            ?? URL(string: "https://github.com/\(cleanRepo)/releases/latest/download/appcast.xml")
 
         do {
             var req = URLRequest(url: apiURL)
@@ -152,15 +170,18 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
                 state = .upToDate(currentVersion: currentStr)
             }
         } catch {
-            if let appcastFallbackURL,
-               let (xmlData, _) = try? await URLSession.shared.data(from: appcastFallbackURL),
+            if let effectiveAppcast,
+               let (xmlData, _) = try? await URLSession.shared.data(from: effectiveAppcast),
                let releases = try? Self.parseAppcastXML(xmlData),
-               let latest = releases.first,
-               let remoteVer = SemanticVersion(string: latest.version),
-               let localVer = SemanticVersion(string: currentStr),
-               remoteVer > localVer {
+               let latest = releases.first {
                 lastCheckedAt = Date()
-                state = .updateAvailable(latest)
+                if let remoteVer = SemanticVersion(string: latest.version),
+                   let localVer = SemanticVersion(string: currentStr),
+                   remoteVer > localVer {
+                    state = .updateAvailable(latest)
+                } else {
+                    state = .upToDate(currentVersion: currentStr)
+                }
                 return
             }
             state = .error(error.localizedDescription)
@@ -190,7 +211,14 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
             try fm.moveItem(at: tmpURL, to: archiveURL)
             state = .verifying
 
-            if let expected = info.expectedSHA256, !expected.isEmpty {
+            var resolvedSHA = info.expectedSHA256
+            if resolvedSHA == nil || resolvedSHA?.isEmpty == true,
+               let sumsURL = info.sha256SumsURL,
+               let (sumsData, _) = try? await URLSession.shared.data(from: sumsURL) {
+                let sumsText = String(decoding: sumsData, as: UTF8.self)
+                resolvedSHA = Self.extractSHA256FromText(sumsText, matchingFilename: archiveURL.lastPathComponent)
+            }
+            if let expected = resolvedSHA, !expected.isEmpty {
                 let actual = try Self.sha256Hex(of: archiveURL)
                 guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
                     throw AutoUpdateError.sha256Mismatch(expected: expected, actual: actual)
@@ -214,8 +242,11 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
 
             let candidateApp = extractDir.appendingPathComponent("Akron Desktop.app", isDirectory: true)
             if fm.fileExists(atPath: candidateApp.path) {
+                Self.stripQuarantine(at: candidateApp)
                 try Self.verifyCodeSignature(of: candidateApp)
-                state = .readyToInstall(candidateApp, info)
+                var updatedInfo = info
+                updatedInfo.expectedSHA256 = resolvedSHA
+                state = .readyToInstall(candidateApp, updatedInfo)
             } else {
                 state = .readyToInstall(archiveURL, info)
             }
@@ -224,10 +255,35 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
         }
     }
 
+    public nonisolated static func installStagedApp(_ stagedAppURL: URL, into targetAppURL: URL) throws {
+        stripQuarantine(at: stagedAppURL)
+        try verifyCodeSignature(of: stagedAppURL)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: targetAppURL.path) {
+            try fm.removeItem(at: targetAppURL)
+        }
+        let copy = Process()
+        copy.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        copy.arguments = [stagedAppURL.path, targetAppURL.path]
+        try copy.run()
+        copy.waitUntilExit()
+        guard copy.terminationStatus == 0 else {
+            throw AutoUpdateError.invalidResponse("Failed copying updated app into \(targetAppURL.path).")
+        }
+        let lsreg = Process()
+        lsreg.executableURL = URL(fileURLWithPath: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+        lsreg.arguments = ["-f", targetAppURL.path]
+        lsreg.standardOutput = FileHandle.nullDevice
+        lsreg.standardError = FileHandle.nullDevice
+        try? lsreg.run()
+        lsreg.waitUntilExit()
+    }
+
     public func installAndRelaunch(stagedAppURL: URL) throws {
         guard stagedAppURL.pathExtension == "app" else {
             throw AutoUpdateError.invalidResponse("Downloaded update is a disk image. Open it from \(stagedAppURL.path) to drag to Applications.")
         }
+        Self.stripQuarantine(at: stagedAppURL)
         try Self.verifyCodeSignature(of: stagedAppURL)
         let currentApp = Bundle.main.bundleURL
         guard currentApp.pathExtension == "app" else {
@@ -241,7 +297,8 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
         while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
         rm -rf "\(currentApp.path)"
         ditto "\(stagedAppURL.path)" "\(currentApp.path)"
-        open "\(currentApp.path)"
+        /usr/bin/xattr -dr com.apple.quarantine "\(currentApp.path)" 2>/dev/null || true
+        open -a "\(currentApp.path)"
         rm -f "$0"
         """
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
@@ -250,6 +307,16 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
         proc.arguments = [scriptURL.path]
         try proc.run()
+    }
+
+    private nonisolated static func stripQuarantine(at url: URL) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+        proc.arguments = ["-dr", "com.apple.quarantine", url.path]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
     }
 
     // MARK: - Parsers & Crypto Verification (Tested)
@@ -266,7 +333,12 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
 
         var bestURL: URL?
         var bestSize: Int64?
+        var sumsURL: URL?
         if let assets = obj["assets"] as? [[String: Any]] {
+            if let sumsAsset = assets.first(where: { ($0["name"] as? String ?? "").uppercased() == "SHA256SUMS.TXT" }),
+               let urlStr = sumsAsset["browser_download_url"] as? String {
+                sumsURL = URL(string: urlStr)
+            }
             // Prefer .zip for atomic OTA replacement, then .dmg
             if let zipAsset = assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".zip") }),
                let urlStr = zipAsset["browser_download_url"] as? String {
@@ -287,6 +359,7 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
             notes: body,
             publishedAt: published,
             downloadURL: bestURL,
+            sha256SumsURL: sumsURL,
             expectedSHA256: sha,
             assetSizeBytes: bestSize
         )

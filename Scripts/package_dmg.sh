@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-1.0.0}"
+VERSION="${1:-1.0.1}"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/Akron Desktop.app"
 DMG_PATH="$DIST_DIR/Akron-Desktop-v${VERSION}-macOS-arm64.dmg"
@@ -10,7 +10,7 @@ ZIP_PATH="$DIST_DIR/Akron-Desktop-v${VERSION}-macOS-arm64.zip"
 SHA_PATH="$DIST_DIR/SHA256SUMS.txt"
 APPCAST_PATH="$DIST_DIR/appcast.xml"
 
-"$ROOT_DIR/Scripts/build_app.sh"
+"$ROOT_DIR/Scripts/build_app.sh" "$VERSION"
 
 # Install cleanly into /Applications when writable so Spotlight/Launchpad always run the newest build
 if [[ -w /Applications ]]; then

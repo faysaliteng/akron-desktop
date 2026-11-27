@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION="${1:-1.0.1}"
+VERSION="${VERSION#v}"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/Akron Desktop.app"
 CONTENTS_DIR="$APP_DIR/Contents"
@@ -210,7 +212,7 @@ cp "$ICON_TMP/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 cp "$SOURCE_MARK_PNG" "$RESOURCES_DIR/akron-mark-3d.png"
 cp "$MASTER_ICON_PNG" "$RESOURCES_DIR/akron-desktop-icon-1024.png"
 
-cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
+cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -232,9 +234,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
