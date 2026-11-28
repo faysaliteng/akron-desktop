@@ -1278,6 +1278,21 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         }
     }
 
+    /// Whether the guest opened the SPICE vdagent port (spice-vdagent is running), i.e. whether
+    /// clipboard text sent over VNC reaches the guest clipboard. nil when QMP can't be queried.
+    public func isSpiceClipboardChannelOpen() -> Bool? {
+        guard let resp = try? sendRawQMP(#"{"execute":"query-chardev"}"#),
+              let data = resp.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = obj["return"] as? [[String: Any]] else {
+            return nil
+        }
+        guard let vdagent = list.first(where: { $0["label"] as? String == "vdagent0" }) else {
+            return false
+        }
+        return vdagent["frontend-open"] as? Bool ?? false
+    }
+
     public func notifyGuestAgent(_ command: CoherenceHostCommand) {
         let port = agentExecTCPPort > 0 ? agentExecTCPPort : coherenceTCPPort
         guard port > 0, let lineData = try? command.encodedJSONLine() else { return }

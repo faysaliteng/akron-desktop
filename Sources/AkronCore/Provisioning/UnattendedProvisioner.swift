@@ -517,12 +517,12 @@ public enum UnattendedProvisioner {
         return destinationISO
     }
 
-    // MARK: - Akron Coherence & MCP Guest Agent Bundle (v2.2.0)
+    // MARK: - Akron Coherence & MCP Guest Agent Bundle (v2.3.0)
 
     public static func buildWindowsCoherenceAgentPS1() -> String {
         return #"""
 $ErrorActionPreference = 'SilentlyContinue'
-$AkronAgentVersion = '2.2.0'
+$AkronAgentVersion = '2.3.0'
 $script:AkronCameraPort = 3240
 $script:LastCameraCheck = [DateTime]::MinValue
 $script:AkronMacFilesPort = 29545
@@ -653,6 +653,69 @@ public static class AkronWin32 {
 }
 "@
 
+# Clipboard bridge for guests without a SPICE agent (Windows 11 ARM64 has none): the host reads and
+# writes the guest clipboard over the agent channel. Plain Win32 calls, so no STA thread is needed.
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class AkronClipboard {
+    [DllImport("user32.dll", SetLastError = true)] static extern bool OpenClipboard(IntPtr hWndNewOwner);
+    [DllImport("user32.dll")] static extern bool CloseClipboard();
+    [DllImport("user32.dll")] static extern bool EmptyClipboard();
+    [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint uFormat);
+    [DllImport("user32.dll")] static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+    [DllImport("user32.dll")] static extern bool IsClipboardFormatAvailable(uint format);
+    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr hMem);
+    [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr hMem);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalFree(IntPtr hMem);
+    const uint CF_UNICODETEXT = 13;
+    const uint GMEM_MOVEABLE = 0x0002;
+
+    static bool Open() {
+        for (int i = 0; i < 25; i++) {
+            if (OpenClipboard(IntPtr.Zero)) return true;
+            System.Threading.Thread.Sleep(20);
+        }
+        return false;
+    }
+
+    public static string GetText() {
+        if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !Open()) return null;
+        try {
+            IntPtr h = GetClipboardData(CF_UNICODETEXT);
+            if (h == IntPtr.Zero) return null;
+            IntPtr p = GlobalLock(h);
+            if (p == IntPtr.Zero) return null;
+            try { return Marshal.PtrToStringUni(p); } finally { GlobalUnlock(h); }
+        } finally {
+            CloseClipboard();
+        }
+    }
+
+    public static bool SetText(string text) {
+        if (text == null) text = "";
+        if (!Open()) return false;
+        try {
+            EmptyClipboard();
+            IntPtr h = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)((text.Length + 1) * 2));
+            if (h == IntPtr.Zero) return false;
+            IntPtr p = GlobalLock(h);
+            if (p == IntPtr.Zero) { GlobalFree(h); return false; }
+            Marshal.Copy(text.ToCharArray(), 0, p, text.Length);
+            Marshal.WriteInt16(p, text.Length * 2, 0);
+            GlobalUnlock(h);
+            if (SetClipboardData(CF_UNICODETEXT, h) == IntPtr.Zero) { GlobalFree(h); return false; }
+            return true;
+        } finally {
+            CloseClipboard();
+        }
+    }
+}
+"@
+
 function Execute-GuestShell([string]$shell, [string]$commandText) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -669,12 +732,22 @@ function Execute-GuestShell([string]$shell, [string]$commandText) {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $proc = [System.Diagnostics.Process]::Start($psi)
-    $stdout = $proc.StandardOutput.ReadToEnd()
-    $stderr = $proc.StandardError.ReadToEnd()
-    $proc.WaitForExit(30000) | Out-Null
+    # Read both pipes asynchronously and bound every wait: a command that never exits (or leaves a
+    # child holding the pipe) must not freeze the agent's RPC loop for good.
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    if (-not $proc.WaitForExit(30000)) {
+        try { $proc.Kill() } catch {}
+    }
+    $stdout = ""
+    $stderr = ""
+    if ($outTask.Wait(2000)) { $stdout = $outTask.Result }
+    if ($errTask.Wait(2000)) { $stderr = $errTask.Result }
+    $exitCode = -1
+    if ($proc.HasExited) { $exitCode = $proc.ExitCode }
     $sw.Stop()
     return @{
-        exitCode = $proc.ExitCode
+        exitCode = $exitCode
         stdout = $stdout
         stderr = $stderr
         durationMs = [int]$sw.ElapsedMilliseconds
@@ -724,6 +797,20 @@ function Invoke-HostCommand([string]$line, [System.IO.StreamWriter]$writer) {
                     durationMs = $res.durationMs
                 } | ConvertTo-Json -Compress
                 $writer.WriteLine($resp)
+            }
+            "setClipboard" {
+                $ok = [AkronClipboard]::SetText([string]$obj.text)
+                $resp = @{ type = "clipboardSet"; id = [string]$obj.id; ok = $ok; seq = [AkronClipboard]::GetClipboardSequenceNumber() } | ConvertTo-Json -Compress
+                $writer.WriteLine($resp)
+            }
+            "getClipboard" {
+                $seq = [AkronClipboard]::GetClipboardSequenceNumber()
+                $resp = @{ type = "clipboard"; id = [string]$obj.id; seq = $seq }
+                if ([string]$obj.sinceSeq -ne [string]$seq) {
+                    $text = [AkronClipboard]::GetText()
+                    if ($text -ne $null) { $resp.text = $text }
+                }
+                $writer.WriteLine(($resp | ConvertTo-Json -Compress))
             }
             "readFile" {
                 $bytes = [System.IO.File]::ReadAllBytes([string]$obj.guestPath)
@@ -902,7 +989,7 @@ function Sync-AkronMacFiles {
 
 $coherenceWorkerScript = @'
 $ErrorActionPreference = 'SilentlyContinue'
-$AkronAgentVersion = '2.2.0'
+$AkronAgentVersion = '2.3.0'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @"
 using System;
@@ -1014,6 +1101,16 @@ while ($true) {
                             "moveResizeWindow" { $h = [IntPtr][Int64]$obj.hwnd; [AkronWin32Stream]::MoveWindow($h, [int]$obj.x, [int]$obj.y, [int]$obj.width, [int]$obj.height, $true) | Out-Null }
                             "closeWindow" { $h = [IntPtr][Int64]$obj.hwnd; [AkronWin32Stream]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }
                             "launchApp" { if (-not [string]::IsNullOrWhiteSpace([string]$obj.command)) { Start-Process -FilePath ([string]$obj.command) } }
+                            "setClipboard" { [AkronClipboard]::SetText([string]$obj.text) | Out-Null }
+                            "updateGuestTools" {
+                                foreach ($drv in @("D","E","F","G","H")) {
+                                    $installer = "$($drv):\Install-AkronGuestTools.cmd"
+                                    if ([System.IO.File]::Exists($installer)) {
+                                        Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$installer`"" -WindowStyle Hidden
+                                        break
+                                    }
+                                }
+                            }
                         }
                     } catch {}
                     $readTask = $reader.ReadLineAsync()

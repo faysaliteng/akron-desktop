@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 public enum CoherenceProtocol {
-    public static let currentGuestAgentVersion = "2.2.0"
+    public static let currentGuestAgentVersion = "2.3.0"
 }
 
 /// Top-level guest application window metadata streamed over VirtIO-Serial (`org.akron.coherence.0`)

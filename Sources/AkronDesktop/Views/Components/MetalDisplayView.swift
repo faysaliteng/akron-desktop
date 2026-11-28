@@ -46,6 +46,9 @@ final class MetalRFBCanvasNSView: NSView, MTKViewDelegate {
     private var lastGuestPoint: (UInt16, UInt16) = (0, 0)
     private var heldModifiers: NSEvent.ModifierFlags = []
     private var keysymTracker = KeysymReleaseTracker()
+    private var commandState = GuestCommandKeyState()
+    private var remappedShortcutKeyCodes: Set<UInt16> = []
+    private static let superKeysym: UInt32 = 0xFFEB
     private var activeGuestCursor: NSCursor?
     private var trackingAreaRef: NSTrackingArea?
 
@@ -452,8 +455,7 @@ final class MetalRFBCanvasNSView: NSView, MTKViewDelegate {
         let diffs: [(NSEvent.ModifierFlags, UInt32)] = [
             (.shift, 0xFFE1),
             (.control, 0xFFE3),
-            (.option, 0xFFE9),
-            (.command, 0xFFEB)
+            (.option, 0xFFE9)
         ]
         for (flag, sym) in diffs {
             let was = heldModifiers.contains(flag)
@@ -462,11 +464,51 @@ final class MetalRFBCanvasNSView: NSView, MTKViewDelegate {
                 rfbClient?.sendKeyEvent(down: now, keysym: sym)
             }
         }
+
+        // ⌘ is not forwarded on press: ⌘C/⌘V/... become Ctrl shortcuts in the guest, and a bare
+        // ⌘ tap (or ⌘ + any other key) still reaches the guest as the Windows/Super key.
+        let commandWas = heldModifiers.contains(.command)
+        let commandNow = newFlags.contains(.command)
+        if commandNow && !commandWas {
+            commandState = GuestCommandKeyState()
+        } else if !commandNow && commandWas {
+            if commandState.superSent {
+                rfbClient?.sendKeyEvent(down: false, keysym: Self.superKeysym)
+            } else if !commandState.usedForShortcut {
+                rfbClient?.sendKeyEvent(down: true, keysym: Self.superKeysym)
+                rfbClient?.sendKeyEvent(down: false, keysym: Self.superKeysym)
+            }
+            commandState = GuestCommandKeyState()
+        }
         heldModifiers = newFlags
+
+        if event.keyCode == 57 { // Caps Lock toggled on the Mac
+            rfbClient?.hostCapsLockToggled(on: event.modifierFlags.contains(.capsLock))
+        }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self,
+              let letter = GuestEditingShortcut.letter(for: event) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        sendGuestControlShortcut(letter: letter, shift: event.modifierFlags.contains(.shift), keyCode: event.keyCode)
+        return true
     }
 
     override func keyDown(with event: NSEvent) {
+        if let letter = GuestEditingShortcut.letter(for: event) {
+            sendGuestControlShortcut(letter: letter, shift: event.modifierFlags.contains(.shift), keyCode: event.keyCode)
+            return
+        }
         guard let sym = RFBKeyMapper.keysym(for: event) else { return }
+        if heldModifiers.contains(.command) && !commandState.superSent {
+            rfbClient?.sendKeyEvent(down: true, keysym: Self.superKeysym)
+            commandState.superSent = true
+        }
+        if RFBKeyMapper.isLetter(sym) {
+            rfbClient?.syncGuestCapsLock(hostCapsLockOn: event.modifierFlags.contains(.capsLock))
+        }
         let res = keysymTracker.keyDown(keyCode: event.keyCode, keysym: sym, isRepeat: event.isARepeat)
         if let prev = res.releasePrevious {
             rfbClient?.sendKeyEvent(down: false, keysym: prev)
@@ -475,8 +517,52 @@ final class MetalRFBCanvasNSView: NSView, MTKViewDelegate {
     }
 
     override func keyUp(with event: NSEvent) {
+        if remappedShortcutKeyCodes.remove(event.keyCode) != nil {
+            return
+        }
         if let sym = keysymTracker.keyUp(keyCode: event.keyCode, fallbackKeysym: RFBKeyMapper.keysym(for: event)) {
             rfbClient?.sendKeyEvent(down: false, keysym: sym)
+        }
+    }
+
+    /// Sends ⌘<letter> to the guest as Ctrl+<letter> (Ctrl+Shift+<letter> with ⇧), the way
+    /// Windows and Linux expect copy/paste/undo. Before a paste the Mac clipboard is pushed to the
+    /// guest first and the keystroke waits briefly so the guest clipboard agent has the new text.
+    private func sendGuestControlShortcut(letter: Character, shift: Bool, keyCode: UInt16) {
+        guard let rfb = rfbClient else { return }
+        commandState.usedForShortcut = true
+        remappedShortcutKeyCodes.insert(keyCode)
+        if commandState.superSent {
+            rfb.sendKeyEvent(down: false, keysym: Self.superKeysym)
+            commandState.superSent = false
+        }
+        let base = String(letter).lowercased().unicodeScalars.first!.value
+        let keysym = shift ? base - 0x20 : base
+        let send = { [weak rfb] in
+            guard let rfb else { return }
+            rfb.sendKeyEvent(down: true, keysym: 0xFFE3)
+            rfb.sendKeyEvent(down: true, keysym: keysym)
+            rfb.sendKeyEvent(down: false, keysym: keysym)
+            rfb.sendKeyEvent(down: false, keysym: 0xFFE3)
+        }
+        switch letter {
+        case "v":
+            // No clipboard channel into this guest (no SPICE agent, no Akron agent 2.3+): type the
+            // Mac clipboard instead so ⌘V still pastes.
+            if !shift, !rfb.guestCanReceiveClipboard,
+               let text = NSPasteboard.general.string(forType: .string), !text.isEmpty {
+                rfb.typeTextAsKeystrokes(text)
+                return
+            }
+            rfb.syncHostClipboardIfNeeded(completion: { send() })
+        case "c", "x":
+            send()
+            // Bring what the guest just copied over to the Mac without waiting for the next poll.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak rfb] in
+                rfb?.pollGuestClipboard()
+            }
+        default:
+            send()
         }
     }
 
@@ -491,12 +577,39 @@ final class MetalRFBCanvasNSView: NSView, MTKViewDelegate {
         let diffs: [(NSEvent.ModifierFlags, UInt32)] = [
             (.shift, 0xFFE1),
             (.control, 0xFFE3),
-            (.option, 0xFFE9),
-            (.command, 0xFFEB)
+            (.option, 0xFFE9)
         ]
         for (flag, sym) in diffs where heldModifiers.contains(flag) {
             rfbClient?.sendKeyEvent(down: false, keysym: sym)
         }
+        if commandState.superSent {
+            rfbClient?.sendKeyEvent(down: false, keysym: Self.superKeysym)
+        }
+        commandState = GuestCommandKeyState()
+        remappedShortcutKeyCodes.removeAll()
         heldModifiers = []
+    }
+}
+
+private struct GuestCommandKeyState {
+    var superSent = false
+    var usedForShortcut = false
+}
+
+/// ⌘ shortcuts the console turns into Ctrl shortcuts for the guest. Only plain ⌘ (or ⌘⇧ for redo)
+/// with these letters; Akron Desktop's own menu shortcuts (⌘N, ⌘L, ⌘R, ⌘⇧V, ...) stay on the Mac.
+enum GuestEditingShortcut {
+    static let letters: Set<Character> = ["a", "c", "v", "x", "z", "y", "f", "s"]
+
+    static func letter(for event: NSEvent) -> Character? {
+        let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
+        guard mods.contains(.command),
+              let chars = event.charactersIgnoringModifiers?.lowercased(),
+              chars.count == 1, let letter = chars.first, letters.contains(letter) else {
+            return nil
+        }
+        if mods == [.command] { return letter }
+        if mods == [.command, .shift] && letter == "z" { return letter }
+        return nil
     }
 }

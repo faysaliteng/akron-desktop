@@ -40,7 +40,7 @@ Unified two-column Carbon-Fiber preferences (`⌘,`): sleep prevention (`IOPMAss
 ![Carbon Edition Settings](docs/screenshots/04-carbon-settings-mcp-and-limits.png)
 
 ### 5. 1-Click OS Image Library (`17` ARM64 Profiles across `6` Categories)
-Categorized gallery (`All`, `Windows`, `Security & Pentest`, `Linux Desktop`, `Enterprise & Cloud`, `macOS & BSD`) with unattended ISO/cloud-init seeding, Windows 11 `Autounattend.xml` unattended setup, `swtpm` TPM 2.0, and Akron Guest Tools `v2.2.0`.
+Categorized gallery (`All`, `Windows`, `Security & Pentest`, `Linux Desktop`, `Enterprise & Cloud`, `macOS & BSD`) with unattended ISO/cloud-init seeding, Windows 11 `Autounattend.xml` unattended setup, `swtpm` TPM 2.0, and Akron Guest Tools `v2.3.0`.
 
 ![OS Gallery](docs/screenshots/05-os-gallery-14-oses.png)
 
@@ -55,7 +55,7 @@ GitHub Releases & Appcast XML update checker with semantic version comparison, `
 ![Auto Updater](docs/screenshots/07-auto-updater.png)
 
 ### 8. Native M-Series Mac Camera, Microphone & Apple Silicon Driver Suite
-Shares your M1/M2/M3/M4 built-in MacBook Camera, Continuity iPhone Camera, or external webcam into Windows 11 & Linux via an on-demand `AVFoundation` -> USB/IP UVC 1.1 High-Speed MJPEG bridge (`10.0.2.2:3240`), alongside full-duplex CoreAudio speaker + microphone (`hda-micro`), hardware entropy (`virtio-rng-pci`), native WebDAV **Mac Files** sharing (`MacSharedFolderServer`), and `akron-guest-tools.iso` (`v2.2.0` with WHLK-signed ARM64 USB/IP VHCI & all VirtIO drivers).
+Shares your M1/M2/M3/M4 built-in MacBook Camera, Continuity iPhone Camera, or external webcam into Windows 11 & Linux via an on-demand `AVFoundation` -> USB/IP UVC 1.1 High-Speed MJPEG bridge (`10.0.2.2:3240`), alongside full-duplex CoreAudio speaker + microphone (`hda-micro`), hardware entropy (`virtio-rng-pci`), native WebDAV **Mac Files** sharing (`MacSharedFolderServer`), and `akron-guest-tools.iso` (`v2.3.0` with WHLK-signed ARM64 USB/IP VHCI & all VirtIO drivers).
 
 ### 9. Kali Linux 2026 & Multi-Distro ARM64 HVF Engine
 Boots `isohybrid` ARM64 Linux installers (Kali Linux, Ubuntu, Fedora, Debian, Arch) cleanly via QEMU + Apple HVF with automatic DeviceTree `virtio-gpu-pci` primary display routing, cold-boot ISO priority, and deterministic shutdown watchdogs — verified end-to-end from Graphical Installer setup through installed Kali Xfce desktop login.
@@ -70,7 +70,7 @@ Boots `isohybrid` ARM64 Linux installers (Kali Linux, Ubuntu, Fedora, Debian, Ar
 
 | Component | Target | Responsibilities |
 |---|---|---|
-| Core Engine | `AkronCore` | `VMConfig` / `AppPreferences`, `OSCatalog` (17 profiles), `VMBundleStore` (APFS copy-on-write clones & snapshots), `VMImportEngine` (`.pvm`/`.utm`/`.vmwarevm`/`.vbox`/`.ova`/QCOW2/VMDK/VDI/VHDX/VHD), `VMConfigurationBuilder` (`VZVirtualMachine`), `QEMUHVFBackend` (`HVF` + `swtpm` + QMP + SLIRP), `UnattendedProvisioner` (Win11 `Autounattend.xml`, `cloud-init`, Guest Tools `v2.2.0` ISO), `USBDeviceManager`, `AkronMCPServer`, `AutoUpdateManager` |
+| Core Engine | `AkronCore` | `VMConfig` / `AppPreferences`, `OSCatalog` (17 profiles), `VMBundleStore` (APFS copy-on-write clones & snapshots), `VMImportEngine` (`.pvm`/`.utm`/`.vmwarevm`/`.vbox`/`.ova`/QCOW2/VMDK/VDI/VHDX/VHD), `VMConfigurationBuilder` (`VZVirtualMachine`), `QEMUHVFBackend` (`HVF` + `swtpm` + QMP + SLIRP), `UnattendedProvisioner` (Win11 `Autounattend.xml`, `cloud-init`, Guest Tools `v2.3.0` ISO), `USBDeviceManager`, `AkronMCPServer`, `AutoUpdateManager` |
 | Desktop App | `AkronDesktop` | SwiftUI + AppKit multi-window suite (`ControlCenterView`, `VMConsoleView` with `MetalDisplayView`, `CoherenceManager` + `CoherenceAppWindow`, `OSGalleryView`, `CreateVMWizardView`, `ImportVMView`, `VMSettingsView`, `AppSettingsView`, `UpdateSheetView`, `MenuBarStatusController`) |
 | CLI & MCP Binary | `akronctl` | Embedded at `Akron Desktop.app/Contents/MacOS/akronctl` with full CLI parity + `mcp-serve` JSON-RPC 2.0 stdio transport |
 
@@ -92,7 +92,7 @@ Windows 11 (Parallels)-8819d970.akronvm/
 ## Display, 3D GPU, Mac Camera, Audio, TPM 2.0 & USB 3.0 Passthrough
 
 - **Zero-Copy Metal `120 Hz` Renderer (`MetalDisplayView`)**: Streams raw BGRA RFB framebuffers directly into an `MTLTexture` + `MTKView` with custom MSL bilinear/nearest sharp filtering (`preferredFramesPerSecond = 120`), eliminating SwiftUI `CGImage` main-thread churn.
-- **Native M-Series Mac FaceTime & Continuity Camera (`MacCameraUSBIPServer`)**: On-demand `AVFoundation` capture (`AVCaptureSession` -> Metal `CIContext` MJPEG) over a byte-exact USB/IP `v1.1.1` UVC `1.0/1.1` bridge paired with Microsoft WHLK-signed ARM64 USB/IP VHCI in `akron-guest-tools.iso` (`v2.2.0`), turning `MacBook Air Camera` / Continuity Camera into a native PnP webcam (`0` error codes) on any Apple Silicon Mac.
+- **Native M-Series Mac FaceTime & Continuity Camera (`MacCameraUSBIPServer`)**: On-demand `AVFoundation` capture (`AVCaptureSession` -> Metal `CIContext` MJPEG) over a byte-exact USB/IP `v1.1.1` UVC `1.0/1.1` bridge paired with Microsoft WHLK-signed ARM64 USB/IP VHCI in `akron-guest-tools.iso` (`v2.3.0`), turning `MacBook Air Camera` / Continuity Camera into a native PnP webcam (`0` error codes) on any Apple Silicon Mac.
 - **Full-Duplex CoreAudio Speakers + Microphone (`hda-micro`) & Entropy (`virtio-rng-pci`)**: Exposes duplex speaker + microphone endpoints alongside full ARM64 VirtIO drivers (`viogpudo`, `NetKVM`, `vioscsi`, `vioserial`, `viofs`, `viorng`, `pvpanic`, `vioinput`, `Balloon`).
 - **Runtime 3D GPU Probe (`QEMUCapabilities`)**: Probes `/opt/homebrew/bin/qemu-system-aarch64` at startup and selects `virtio-gpu-rutabaga-pci` -> `virtio-gpu-gl-pci` -> `virtio-gpu-pci` (`max_hostmem=536870912`), or native Apple `VZVirtioGraphicsDeviceConfiguration` on AVF.
 - **TPM 2.0 (`swtpm`)**: Automatically launches `swtpm socket --tpm2 --tpmstate dir=.../tpm` and attaches `-device tpm-tis-device,tpmdev=tpm0,ppi=off` for Windows 11 24H2 & Windows Server 2025 compliance.
@@ -104,7 +104,7 @@ Windows 11 (Parallels)-8819d970.akronvm/
 
 | Category | Profiles | Provisioning Highlights |
 |---|---|---|
-| **Windows** | Windows 11 Pro/Home 24H2, Windows Server 2025 | Unattended `Autounattend.xml` ISO + `noprompt` El Torito patch + `swtpm` TPM 2.0 + VirtIO drivers + Coherence `v2.2.0` + RemoteFX `.rdp` |
+| **Windows** | Windows 11 Pro/Home 24H2, Windows Server 2025 | Unattended `Autounattend.xml` ISO + `noprompt` El Torito patch + `swtpm` TPM 2.0 + VirtIO drivers + Coherence `v2.3.0` + RemoteFX `.rdp` |
 | **Security & Pentest** | Kali Linux 2026 ARM64, BlackArch Linux ARM64 | Rosetta 2 `x86_64` binfmt support + USB Wi-Fi/SDR `usb-host` passthrough |
 | **Linux Desktop** | Ubuntu 24.04 LTS Desktop, Fedora Workstation 45, openSUSE Tumbleweed | Direct official ISO/cloud-init provisioning + Mesa/VirtioFS/Rosetta Guest Tools ISO |
 | **Enterprise & Cloud** | Ubuntu 24.04 Cloud (`qcow2`), Ubuntu 24.04 Server, Debian 13 (Trixie), Rocky Linux 9, AlmaLinux 9, Arch Linux ARM64, Alpine Linux 3.21 | `cloud-init` seed ISOs, serial console UART, VirtioFS shared folders, instant snapshots |
@@ -140,7 +140,7 @@ Akron Desktop includes a native **Model Context Protocol (MCP)** JSON-RPC 2.0 se
 | `vm_import` | Import external Parallels `.pvm`, UTM `.utm`, VMware `.vmwarevm`, VirtualBox `.vbox`, `.ova`/`.ovf`, QCOW2, VMDK, VDI, VHDX, or VHD disks |
 | `vm_configure_hardware` | Update vCPUs, RAM MB, display resolution, 3D GPU mode, TPM 2.0, storage bus, or boot order |
 | `vm_snapshot` | Create, list, or restore instant APFS copy-on-write snapshots |
-| `vm_exec` | Execute commands inside live Windows/Linux guests over Akron Guest Tools `v2.2.0` RPC (`TCP 29542`) with `stdout`/`stderr`/exit code |
+| `vm_exec` | Execute commands inside live Windows/Linux guests over Akron Guest Tools `v2.3.0` RPC (`TCP 29542`) with `stdout`/`stderr`/exit code |
 | `vm_screenshot` | Capture live VM framebuffer via QMP (`screendump` PPM -> PNG) returned as standard MCP `image` content |
 | `vm_gui_input` | Inject QMP pointer moves/clicks (`x`, `y`, normalized `0..1920`) and keyboard keystrokes/shortcuts into live VMs |
 | `vm_windows` | Query live Coherence top-level guest window HWNDs, titles, PIDs, and coordinates |
@@ -163,6 +163,7 @@ AKRONCTL="/Applications/Akron Desktop.app/Contents/MacOS/akronctl"
 "$AKRONCTL" snapshot create "Windows 11 Lab" "Clean Desktop"
 "$AKRONCTL" resize "Windows 11 Lab" 256
 "$AKRONCTL" update --check
+"$AKRONCTL" guest-tools --rebuild   # rebuild akron-guest-tools.iso with the current agent
 "$AKRONCTL" mcp-serve
 ```
 

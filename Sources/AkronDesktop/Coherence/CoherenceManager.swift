@@ -231,6 +231,9 @@ final class CoherenceManager: ObservableObject {
 
         if let backend = controller.qemuBackend {
             session.rfbClient.clipboardSyncEnabled = controller.record.config.enableClipboardSharing
+            session.rfbClient.guestAgentRPCPort = backend.agentExecTCPPort
+            session.rfbClient.guestAgentCoherencePort = backend.coherenceTCPPort
+            session.rfbClient.spiceClipboardProbe = { [weak backend] in backend?.isSpiceClipboardChannelOpen() }
             session.rfbClient.connect(unixSocketPath: backend.vncSocketURL.path)
             startAgentSocketLoop(
                 session: session,

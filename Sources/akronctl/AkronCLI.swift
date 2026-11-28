@@ -53,6 +53,8 @@ struct AkronCLI {
                 runUSBList()
             case "serve-mac-files":
                 try runServeMacFiles(args: Array(args.dropFirst()), store: store)
+            case "guest-tools":
+                try runGuestTools(args: Array(args.dropFirst()), store: store)
             case "help", "-h", "--help":
                 printUsage()
             default:
@@ -893,6 +895,42 @@ struct AkronCLI {
         }
     }
 
+    /// Builds `akron-guest-tools.iso` with the current Windows agent. Writes to a temp file and renames
+    /// it into place so a VM that has the old ISO open keeps reading a consistent image.
+    private static func runGuestTools(args: [String], store: VMBundleStore) throws {
+        var rebuild = false
+        var outPath: String?
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--rebuild": rebuild = true
+            case "--out":
+                i += 1
+                guard i < args.count else { throw CLIError.invalidArgument("--out needs a path") }
+                outPath = args[i]
+            default:
+                throw CLIError.invalidArgument("Unknown guest-tools option: \(args[i])")
+            }
+            i += 1
+        }
+        let dest = outPath.map { URL(fileURLWithPath: $0) }
+            ?? store.imagesDirectory.appendingPathComponent("akron-guest-tools.iso")
+        let current = (try? Data(contentsOf: dest, options: .mappedIfSafe))?
+            .range(of: Data("$AkronAgentVersion = '\(CoherenceProtocol.currentGuestAgentVersion)'".utf8)) != nil
+        if current && !rebuild {
+            print("\(dest.path) already has agent v\(CoherenceProtocol.currentGuestAgentVersion)")
+            return
+        }
+        let tmp = dest.deletingLastPathComponent().appendingPathComponent(".\(dest.lastPathComponent).\(UUID().uuidString).tmp.iso")
+        print("Building Windows ARM64 Guest Tools (agent v\(CoherenceProtocol.currentGuestAgentVersion))...")
+        _ = try UnattendedProvisioner.fetchAndBuildWindows11ARM64GuestToolsISO(destinationISO: tmp)
+        if rename(tmp.path, dest.path) != 0 {
+            try? FileManager.default.removeItem(at: tmp)
+            throw CLIError.invalidArgument("Could not move the new ISO into place at \(dest.path)")
+        }
+        print(dest.path)
+    }
+
     private static func runUSBList() {
         let devices = USBDeviceManager.listConnectedDevices()
         if devices.isEmpty {
@@ -989,6 +1027,7 @@ struct AkronCLI {
           update [--check | --apply]           Check or apply GitHub Releases / Appcast OTA updates
           usb-list                             List physical host USB 3.0 devices available for passthrough
           serve-mac-files [--port P]           Start standalone Mac Files WebDAV host server (127.0.0.1:29545)
+          guest-tools [--rebuild] [--out PATH] Build the Windows ARM64 Guest Tools ISO with the current agent (v\(CoherenceProtocol.currentGuestAgentVersion))
         """)
     }
 }

@@ -31,6 +31,8 @@ private final class RFBTransport: @unchecked Sendable {
     var onCursor: (@Sendable (_ cursor: NSCursor?) -> Void)?
     var onServerCutText: (@Sendable (_ text: String) -> Void)?
     var onExtendedDesktopSupport: (@Sendable (_ supported: Bool, _ screenID: UInt32, _ flags: UInt32) -> Void)?
+    /// Guest keyboard LEDs from QEMU's LED-state pseudo-encoding (bit 0 Scroll, bit 1 Num, bit 2 Caps).
+    var onLEDState: (@Sendable (_ state: UInt8) -> Void)?
 
     func connect(unixSocketPath: String) {
         stateLock.lock()
@@ -181,8 +183,11 @@ private final class RFBTransport: @unchecked Sendable {
         pf[16] = 0
         guard writeSynchronized(fd: fd, data: pf) else { return }
 
-        // 5. SetEncodings: CopyRect (1), Raw (0), ExtendedDesktopSize (-308), DesktopSize (-223), RichCursor (-239)
-        let encodings: [Int32] = [1, 0, -308, -223, -239]
+        // 5. SetEncodings: CopyRect (1), Raw (0), ExtendedDesktopSize (-308), DesktopSize (-223), RichCursor (-239),
+        //    LEDState (-261). Advertising LEDState turns off QEMU's own Caps Lock guessing ("lock key
+        //    sync"), which drifts out of step with the guest and inverts typed case; the client then
+        //    matches the guest's real Caps Lock LED to the Mac's instead.
+        let encodings: [Int32] = [1, 0, -308, -223, -239, -261]
         var enc = Data(capacity: 4 + encodings.count * 4)
         enc.append(2)
         enc.append(0)
@@ -250,6 +255,9 @@ private final class RFBTransport: @unchecked Sendable {
                                 incremental = 0
                                 resized = true
                             }
+                        } else if encoding == -261 { // LEDState
+                            guard let led = Self.readExact(fd: fd, count: 1) else { return }
+                            onLEDState?(led[0])
                         } else if encoding == -223 { // DesktopSize
                             if rw > 0 && rh > 0 && (rw != width || rh != height) {
                                 width = rw
@@ -516,6 +524,24 @@ public final class RFBClient: ObservableObject {
     private var framesInWindow = 0
     private var windowStart = Date()
     private var lastSyncedChangeCount = NSPasteboard.general.changeCount
+    /// Guest Caps Lock as last reported by its keyboard LED (nil until QEMU reports it).
+    private var guestCapsLockOn: Bool?
+
+    // Clipboard bridge through the Akron guest agent, for guests without a SPICE clipboard agent.
+    /// Agent RPC port forwarded to guest:29542 (0 = none).
+    public var guestAgentRPCPort: Int = 0
+    /// Agent Coherence port forwarded to guest:29541 (0 = none), used only as a write fallback.
+    public var guestAgentCoherencePort: Int = 0
+    /// Reports whether the guest's SPICE clipboard agent is connected (QMP `query-chardev`).
+    public var spiceClipboardProbe: (@Sendable () -> Bool?)?
+    /// true once the agent answered a clipboard request; false after it repeatedly did not.
+    public private(set) var guestAgentClipboardAvailable: Bool?
+    public private(set) var spiceClipboardOpen: Bool?
+    private var lastGuestClipboardSequence: String?
+    private var guestClipboardPollInFlight = false
+    private var guestClipboardPollFailures = 0
+    private var clipboardTick = 0
+    private let clipboardQueue = DispatchQueue(label: "com.akron.rfb.clipboard", qos: .userInitiated)
     private var primaryScreenID: UInt32 = 0
     private var primaryScreenFlags: UInt32 = 0
     private var generationCounter: UInt64 = 0
@@ -524,7 +550,12 @@ public final class RFBClient: ObservableObject {
         transport.onStateChange = { [weak self] connected, width, height, err in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let wasConnected = self.isConnected
                 self.isConnected = connected
+                if connected && !wasConnected {
+                    self.guestCapsLockOn = nil
+                    self.requestGuestLEDStateSoon()
+                }
                 if !connected {
                     self.estimatedFPS = 0
                     self.guestCursor = nil
@@ -570,6 +601,11 @@ public final class RFBClient: ObservableObject {
                     self.framesInWindow = 0
                     self.windowStart = Date()
                 }
+            }
+        }
+        transport.onLEDState = { [weak self] state in
+            Task { @MainActor [weak self] in
+                self?.guestCapsLockOn = (state & 0x04) != 0
             }
         }
         transport.onCursor = { [weak self] cursor in
@@ -635,6 +671,7 @@ public final class RFBClient: ObservableObject {
 
     public func typeTextAsKeystrokes(_ text: String) {
         guard isConnected, !text.isEmpty else { return }
+        syncGuestCapsLock(hostCapsLockOn: false)
         let shiftedPunctuation = Set("~!@#$%^&*()_+{}|:\"<>?")
         let snapshot = String(text.prefix(4096))
         Task {
@@ -668,12 +705,109 @@ public final class RFBClient: ObservableObject {
         }
     }
 
-    public func syncHostClipboardIfNeeded() {
+    /// Toggles the guest's Caps Lock when its LED disagrees with the Mac's Caps Lock, so typed
+    /// letters come out in the case the Mac shows. No-op until the guest has reported its LEDs.
+    public func syncGuestCapsLock(hostCapsLockOn: Bool) {
+        guard isConnected, let guestOn = guestCapsLockOn, guestOn != hostCapsLockOn else { return }
+        sendKeyEvent(down: true, keysym: 0xFFE5)
+        sendKeyEvent(down: false, keysym: 0xFFE5)
+        guestCapsLockOn = hostCapsLockOn
+    }
+
+    /// Called when the Mac's Caps Lock key toggles. Matches the guest to the Mac when the guest LED
+    /// is known; otherwise forwards the key so the guest still toggles along with the Mac.
+    public func hostCapsLockToggled(on hostCapsLockOn: Bool) {
+        guard isConnected else { return }
+        if guestCapsLockOn == nil {
+            sendKeyEvent(down: true, keysym: 0xFFE5)
+            sendKeyEvent(down: false, keysym: 0xFFE5)
+        } else {
+            syncGuestCapsLock(hostCapsLockOn: hostCapsLockOn)
+        }
+    }
+
+    /// QEMU reports LEDs only when they change, so toggle Caps Lock twice (no net change) to make the
+    /// guest report its current state when none arrived on connect.
+    private func requestGuestLEDStateSoon() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self, self.isConnected, self.guestCapsLockOn == nil else { return }
+            for _ in 0..<2 {
+                self.sendKeyEvent(down: true, keysym: 0xFFE5)
+                self.sendKeyEvent(down: false, keysym: 0xFFE5)
+            }
+        }
+    }
+
+    /// True when Mac clipboard text can reach the guest clipboard (SPICE agent or Akron agent).
+    /// Unknown counts as true so a paste is never turned into typing on a guess.
+    public var guestCanReceiveClipboard: Bool {
+        if spiceClipboardOpen == true || guestAgentClipboardAvailable == true { return true }
+        if spiceClipboardOpen == false && guestAgentClipboardAvailable == false { return false }
+        return guestAgentRPCPort == 0 && spiceClipboardOpen == nil
+    }
+
+    /// Called about once a second while the console is open: copies guest clipboard changes to the
+    /// Mac (via the Akron agent) and refreshes which clipboard channels the guest has.
+    public func tickGuestClipboard() {
         guard isConnected, clipboardSyncEnabled else { return }
+        clipboardTick &+= 1
+        if clipboardTick % 5 == 1, let probe = spiceClipboardProbe {
+            clipboardQueue.async { [weak self] in
+                let open = probe()
+                Task { @MainActor [weak self] in
+                    if let open { self?.spiceClipboardOpen = open }
+                }
+            }
+        }
+        // Back off to every 5 s while the agent does not answer (not installed or older than 2.3.0).
+        if guestAgentClipboardAvailable == false && clipboardTick % 5 != 0 { return }
+        pollGuestClipboard()
+    }
+
+    /// Reads the guest clipboard now (e.g. right after ⌘C/⌘X was sent to the guest).
+    public func pollGuestClipboard() {
+        let port = guestAgentRPCPort
+        guard isConnected, clipboardSyncEnabled, port > 0, !guestClipboardPollInFlight else { return }
+        guestClipboardPollInFlight = true
+        let since = lastGuestClipboardSequence
+        clipboardQueue.async { [weak self] in
+            let snap = GuestAgentClipboard.snapshot(sinceSequence: since, rpcPort: port)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.guestClipboardPollInFlight = false
+                guard let snap else {
+                    self.guestClipboardPollFailures += 1
+                    if self.guestClipboardPollFailures >= 2 { self.guestAgentClipboardAvailable = false }
+                    return
+                }
+                self.guestClipboardPollFailures = 0
+                self.guestAgentClipboardAvailable = true
+                let isFirstRead = self.lastGuestClipboardSequence == nil
+                self.lastGuestClipboardSequence = snap.sequence
+                // The first read only records where the guest clipboard is; it never overwrites
+                // what the Mac clipboard already holds when the console opens.
+                guard !isFirstRead, let text = snap.text, !text.isEmpty else { return }
+                let pb = NSPasteboard.general
+                if pb.string(forType: .string) != text {
+                    pb.clearContents()
+                    pb.setString(text, forType: .string)
+                    self.lastSyncedChangeCount = pb.changeCount
+                }
+            }
+        }
+    }
+
+    /// Sends the Mac clipboard text to the guest if it changed since the last sync.
+    /// Returns true when new text was sent; `completion` runs once the guest should have it
+    /// (immediately when nothing changed).
+    @discardableResult
+    public func syncHostClipboardIfNeeded(completion: (@MainActor () -> Void)? = nil) -> Bool {
+        guard isConnected, clipboardSyncEnabled else { completion?(); return false }
         let pb = NSPasteboard.general
-        guard pb.changeCount != lastSyncedChangeCount else { return }
+        guard pb.changeCount != lastSyncedChangeCount else { completion?(); return false }
         lastSyncedChangeCount = pb.changeCount
-        guard let str = pb.string(forType: .string), !str.isEmpty else { return }
+        guard let str = pb.string(forType: .string), !str.isEmpty else { completion?(); return false }
+        pushTextToGuestAgent(str, completion: completion)
         let data = Data(str.prefix(64 * 1024).utf8)
         var packet = Data(capacity: 8 + data.count)
         packet.append(6) // ClientCutText
@@ -682,6 +816,30 @@ public final class RFBClient: ObservableObject {
         packet.append(Data(bytes: &lenBE, count: 4))
         packet.append(data)
         transport.sendPacket(packet)
+        return true
+    }
+
+    private func pushTextToGuestAgent(_ text: String, completion: (@MainActor () -> Void)?) {
+        let rpc = guestAgentRPCPort
+        let coherence = guestAgentCoherencePort
+        guard (rpc > 0 || coherence > 0) && guestAgentClipboardAvailable != false else {
+            // Only the SPICE path: give the guest agent a moment to take the new clipboard.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { MainActor.assumeIsolated { completion?() } }
+            return
+        }
+        let payload = String(text.prefix(4 * 1024 * 1024))
+        clipboardQueue.async { [weak self] in
+            let ok = GuestAgentClipboard.setText(payload, rpcPort: rpc)
+            if !ok {
+                GuestAgentClipboard.sendTextOverCoherence(payload, coherencePort: coherence)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                MainActor.assumeIsolated {
+                    if ok { self?.guestAgentClipboardAvailable = true }
+                    completion?()
+                }
+            }
+        }
     }
 
     public func sendPointerEvent(buttonMask: UInt8, x: UInt16, y: UInt16) {
@@ -746,6 +904,10 @@ public struct KeysymReleaseTracker: Sendable {
 
 /// Shared macOS NSEvent -> X11 keysym mapper for both Console and Coherence canvases.
 public enum RFBKeyMapper {
+    public static func isLetter(_ keysym: UInt32) -> Bool {
+        (keysym >= 0x41 && keysym <= 0x5A) || (keysym >= 0x61 && keysym <= 0x7A)
+    }
+
     public static func keysym(for event: NSEvent) -> UInt32? {
         switch event.keyCode {
         case 36, 76: return 0xFF0D
