@@ -100,6 +100,9 @@ final class AppState: ObservableObject {
         didSet {
             guard !isBootstrappingPreferences else { return }
             persistPreferences()
+            for controller in controllers.values {
+                controller.autoUpdateGuestAgent = preferences.autoUpdateGuestTools
+            }
         }
     }
 
@@ -185,6 +188,7 @@ final class AppState: ObservableObject {
 
     private func makeController(for record: VMRecord) -> VMController {
         let ctrl = VMController(record: record, store: store)
+        ctrl.autoUpdateGuestAgent = preferences.autoUpdateGuestTools
         ctrl.onDidBecomeInactive = { [weak self] vmID in
             self?.coherenceManager.exitCoherence(for: vmID)
         }

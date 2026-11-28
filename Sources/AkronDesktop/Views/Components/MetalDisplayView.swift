@@ -595,21 +595,3 @@ private struct GuestCommandKeyState {
     var superSent = false
     var usedForShortcut = false
 }
-
-/// ⌘ shortcuts the console turns into Ctrl shortcuts for the guest. Only plain ⌘ (or ⌘⇧ for redo)
-/// with these letters; Akron Desktop's own menu shortcuts (⌘N, ⌘L, ⌘R, ⌘⇧V, ...) stay on the Mac.
-enum GuestEditingShortcut {
-    static let letters: Set<Character> = ["a", "c", "v", "x", "z", "y", "f", "s"]
-
-    static func letter(for event: NSEvent) -> Character? {
-        let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
-        guard mods.contains(.command),
-              let chars = event.charactersIgnoringModifiers?.lowercased(),
-              chars.count == 1, let letter = chars.first, letters.contains(letter) else {
-            return nil
-        }
-        if mods == [.command] { return letter }
-        if mods == [.command, .shift] && letter == "z" { return letter }
-        return nil
-    }
-}

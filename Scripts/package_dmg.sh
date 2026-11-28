@@ -72,6 +72,7 @@ cat > "$APPCAST_PATH" <<XML
           <li>Built-in MCP Server (akronctl mcp-serve) with 13 VM &amp; GUI automation tools</li>
           <li>Akron Coherence Mode (Ctrl+Cmd+C) &amp; Guest Tools v2.3.0</li>
           <li>Mac-style copy &amp; paste in every guest: Cmd+C/V/X/A/Z map to Ctrl, two-way clipboard on Windows 11 ARM64, Caps Lock follows the Mac</li>
+          <li>Older Windows guest agents update themselves in place, no reboot</li>
           <li>Built-in Mac Files WebDAV host server &amp; zero-hang VM power watchdog</li>
           <li>1-Click Kali Linux, Ubuntu, &amp; Windows 11 QEMU HVF support with live session reattach</li>
         </ul>

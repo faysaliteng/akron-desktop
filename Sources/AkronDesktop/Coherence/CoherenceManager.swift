@@ -524,9 +524,9 @@ final class CoherenceManager: ObservableObject {
                 }
             }
         }
-        session.agentTransport.onAgentVersion = { [weak self, weak session, weak controller, weak appState] version in
-            Task { @MainActor [weak self, weak session, weak controller, weak appState] in
-                guard let self, let session, let controller, let appState else { return }
+        session.agentTransport.onAgentVersion = { [weak controller, weak appState] version in
+            Task { @MainActor [weak controller, weak appState] in
+                guard let controller, let appState else { return }
                 let previous = controller.detectedGuestToolsVersion
                 controller.detectedGuestToolsVersion = version
                 if previous != version,
@@ -534,8 +534,9 @@ final class CoherenceManager: ObservableObject {
                    let targetVer = SemanticVersion(string: CoherenceProtocol.currentGuestAgentVersion),
                    currentVer < targetVer,
                    appState.preferences.autoUpdateGuestTools {
-                    _ = try? await controller.prepareAndMountGuestTools(downloadManager: appState.downloadManager)
-                    self.sendCommand(.updateGuestTools(), on: session)
+                    // 2.2.0 agents ignore updateGuestTools on this channel; updateGuestAgent()
+                    // mounts the new disc and starts the installer in a way every version accepts.
+                    await controller.updateGuestAgent()
                 }
             }
         }

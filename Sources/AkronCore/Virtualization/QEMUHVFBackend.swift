@@ -547,6 +547,34 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         _ = try sendRawQMP(json)
     }
 
+    /// Re-opens every guest CD drive that currently holds `path`, so QEMU reads the file now at
+    /// that path instead of the image it opened earlier (an atomic rebuild leaves QEMU on the old
+    /// inode). Returns true when at least one drive was refreshed.
+    @discardableResult
+    public func refreshMedia(holding path: String) -> Bool {
+        guard let resp = try? sendRawQMP(#"{"execute":"query-block"}"#),
+              let data = resp.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let blocks = obj["return"] as? [[String: Any]] else {
+            return false
+        }
+        let target = URL(fileURLWithPath: path).standardizedFileURL.path
+        var refreshed = false
+        for block in blocks {
+            guard let device = block["device"] as? String, !device.isEmpty,
+                  let inserted = block["inserted"] as? [String: Any],
+                  let file = inserted["file"] as? String,
+                  URL(fileURLWithPath: file).standardizedFileURL.path == target else { continue }
+            let args: [String: Any] = [
+                "device": device, "filename": target, "format": "raw", "read-only-mode": "read-only"
+            ]
+            guard let json = try? JSONSerialization.data(withJSONObject: ["execute": "blockdev-change-medium", "arguments": args]),
+                  let line = String(data: json, encoding: .utf8) else { continue }
+            if (try? sendRawQMP(line)) != nil { refreshed = true }
+        }
+        return refreshed
+    }
+
     public func ejectISO() throws {
         _ = try sendRawQMP(#"{"execute":"eject","arguments":{"id":"scsicd_hot0","force":true}}"#)
     }

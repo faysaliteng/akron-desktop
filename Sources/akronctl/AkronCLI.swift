@@ -915,19 +915,9 @@ struct AkronCLI {
         }
         let dest = outPath.map { URL(fileURLWithPath: $0) }
             ?? store.imagesDirectory.appendingPathComponent("akron-guest-tools.iso")
-        let current = (try? Data(contentsOf: dest, options: .mappedIfSafe))?
-            .range(of: Data("$AkronAgentVersion = '\(CoherenceProtocol.currentGuestAgentVersion)'".utf8)) != nil
-        if current && !rebuild {
-            print("\(dest.path) already has agent v\(CoherenceProtocol.currentGuestAgentVersion)")
-            return
-        }
-        let tmp = dest.deletingLastPathComponent().appendingPathComponent(".\(dest.lastPathComponent).\(UUID().uuidString).tmp.iso")
-        print("Building Windows ARM64 Guest Tools (agent v\(CoherenceProtocol.currentGuestAgentVersion))...")
-        _ = try UnattendedProvisioner.fetchAndBuildWindows11ARM64GuestToolsISO(destinationISO: tmp)
-        if rename(tmp.path, dest.path) != 0 {
-            try? FileManager.default.removeItem(at: tmp)
-            throw CLIError.invalidArgument("Could not move the new ISO into place at \(dest.path)")
-        }
+        print("Guest Tools agent v\(CoherenceProtocol.currentGuestAgentVersion)...")
+        let rebuilt = try UnattendedProvisioner.ensureCurrentWindowsGuestToolsISO(at: dest, forceRebuild: rebuild)
+        if !rebuilt { print("Already current.") }
         print(dest.path)
     }
 

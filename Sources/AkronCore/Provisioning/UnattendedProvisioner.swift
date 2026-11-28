@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum ProvisioningError: LocalizedError {
@@ -323,6 +324,34 @@ public enum UnattendedProvisioner {
 
         try makeHybridISO(from: stagingDir, volumeName: "AKRONTOOLS", outputISO: destinationISO)
         return destinationISO
+    }
+
+    /// True when the Guest Tools ISO at `url` already carries this build's Windows agent.
+    public static func windowsGuestToolsISOIsCurrent(at url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return false }
+        let marker = "$AkronAgentVersion = '\(CoherenceProtocol.currentGuestAgentVersion)'"
+        return data.range(of: Data(marker.utf8)) != nil
+    }
+
+    /// Makes sure `akron-guest-tools.iso` at `destinationISO` carries this build's Windows agent,
+    /// rebuilding it when needed. The new image is built next to it and renamed into place, so a VM
+    /// that still has the old file open keeps reading a consistent image. Returns true if rebuilt.
+    @discardableResult
+    public static func ensureCurrentWindowsGuestToolsISO(at destinationISO: URL, forceRebuild: Bool = false) throws -> Bool {
+        if !forceRebuild && windowsGuestToolsISOIsCurrent(at: destinationISO) {
+            return false
+        }
+        let dir = destinationISO.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmp = dir.appendingPathComponent(".\(destinationISO.lastPathComponent).\(UUID().uuidString).tmp.iso")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        _ = try fetchAndBuildWindows11ARM64GuestToolsISO(destinationISO: tmp)
+        guard Darwin.rename(tmp.path, destinationISO.path) == 0 else {
+            throw NSError(domain: "AkronGuestTools", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Could not move the new Guest Tools ISO into place at \(destinationISO.path)"
+            ])
+        }
+        return true
     }
 
     /// Streams only the signed Windows 11 ARM64 VirtIO drivers (`viogpudo`, `NetKVM`, `vioscsi`, `vioserial`,

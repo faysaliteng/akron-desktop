@@ -16,18 +16,18 @@ public enum GuestAgentClipboard {
     public static func setText(_ text: String, rpcPort: Int, timeout: TimeInterval = 1.5) -> Bool {
         guard rpcPort > 0 else { return false }
         let request: [String: Any] = ["cmd": "setClipboard", "id": UUID().uuidString, "text": text]
-        guard let reply = exchange(request, port: rpcPort, timeout: timeout) else { return false }
+        guard let reply = GuestAgentWire.exchange(request, port: rpcPort, timeout: timeout) else { return false }
         return reply["type"] as? String == "clipboardSet" && (reply["ok"] as? Bool ?? false)
     }
 
     /// Fire-and-forget write over the Coherence channel, for agents whose RPC loop is busy.
     public static func sendTextOverCoherence(_ text: String, coherencePort: Int) {
         guard coherencePort > 0,
-              let line = encodeLine(["cmd": "setClipboard", "text": text]) else { return }
-        let fd = connectLoopback(port: coherencePort, timeout: 1.0)
+              let line = GuestAgentWire.encodeLine(["cmd": "setClipboard", "text": text]) else { return }
+        let fd = GuestAgentWire.connectLoopback(port: coherencePort, timeout: 1.0)
         guard fd >= 0 else { return }
         defer { Darwin.close(fd) }
-        _ = writeAll(fd: fd, data: line)
+        _ = GuestAgentWire.writeAll(fd: fd, data: line)
         // Give the agent a moment to read the line before the socket closes.
         usleep(150_000)
     }
@@ -37,7 +37,7 @@ public enum GuestAgentClipboard {
         guard rpcPort > 0 else { return nil }
         var request: [String: Any] = ["cmd": "getClipboard", "id": UUID().uuidString]
         if let sinceSequence { request["sinceSeq"] = sinceSequence }
-        guard let reply = exchange(request, port: rpcPort, timeout: timeout),
+        guard let reply = GuestAgentWire.exchange(request, port: rpcPort, timeout: timeout),
               reply["type"] as? String == "clipboard" else { return nil }
         let seq: String
         if let n = reply["seq"] as? NSNumber {
@@ -47,17 +47,19 @@ public enum GuestAgentClipboard {
         }
         return Snapshot(sequence: seq, text: reply["text"] as? String)
     }
+}
 
-    // MARK: - Wire
+/// Line-delimited JSON over the loopback ports QEMU forwards to the guest agent.
+enum GuestAgentWire {
 
-    private static func encodeLine(_ object: [String: Any]) -> Data? {
+    static func encodeLine(_ object: [String: Any]) -> Data? {
         guard var data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
         data.append(0x0A)
         return data
     }
 
     /// Sends one JSON line and returns the first JSON reply line that is not a `hello` banner.
-    private static func exchange(_ request: [String: Any], port: Int, timeout: TimeInterval) -> [String: Any]? {
+    static func exchange(_ request: [String: Any], port: Int, timeout: TimeInterval) -> [String: Any]? {
         guard let line = encodeLine(request) else { return nil }
         let fd = connectLoopback(port: port, timeout: timeout)
         guard fd >= 0 else { return nil }
@@ -82,7 +84,7 @@ public enum GuestAgentClipboard {
         return nil
     }
 
-    private static func connectLoopback(port: Int, timeout: TimeInterval) -> Int32 {
+    static func connectLoopback(port: Int, timeout: TimeInterval) -> Int32 {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return -1 }
         let secs = Int(timeout)
@@ -108,7 +110,7 @@ public enum GuestAgentClipboard {
         return fd
     }
 
-    private static func writeAll(fd: Int32, data: Data) -> Bool {
+    static func writeAll(fd: Int32, data: Data) -> Bool {
         data.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return false }
             var sent = 0

@@ -18,6 +18,10 @@ public final class VMController: NSObject, ObservableObject {
     @Published public private(set) var attachedRuntimeISOs: [URL] = []
     @Published public private(set) var runtimeAttachedUSB: [USBPassthroughFilter] = []
     @Published public var detectedGuestToolsVersion: String?
+    /// Mirrors the "Automatically update Guest Tools" preference.
+    public var autoUpdateGuestAgent = true
+    private var guestAgentWatchTask: Task<Void, Never>?
+    private var guestAgentUpdateAttemptedFor: String?
     @Published public private(set) var cpuUsagePercent: Double = 0
     @Published public private(set) var cpuHistory: [Double] = Array(repeating: 0, count: 30)
     @Published public private(set) var memoryResidentMB: Int = 0
@@ -786,15 +790,9 @@ public final class VMController: NSObject, ObservableObject {
         do {
             let imagesDir = store.effectiveImagesDirectory
             let guestToolsISO = imagesDir.appendingPathComponent("akron-guest-tools.iso")
-            let isoData = try? Data(contentsOf: guestToolsISO, options: .mappedIfSafe)
-            let hasCurrentAgent = FileManager.default.fileExists(atPath: guestToolsISO.path)
-                && (isoData?.range(of: Data("DwmGetWindowAttribute".utf8)) != nil)
-                && (isoData?.range(of: Data(CoherenceProtocol.currentGuestAgentVersion.utf8)) != nil)
-                && (isoData?.range(of: Data("USBip".utf8)) != nil)
-                && (isoData?.range(of: Data("Sync-AkronMacFiles".utf8)) != nil)
-            if !hasCurrentAgent {
-                _ = try UnattendedProvisioner.fetchAndBuildWindows11ARM64GuestToolsISO(destinationISO: guestToolsISO)
-            }
+            _ = try await Task.detached(priority: .userInitiated) {
+                try UnattendedProvisioner.ensureCurrentWindowsGuestToolsISO(at: guestToolsISO)
+            }.value
 
             if runtimeState == .running && qemuBackend != nil {
                 attachUSBISO(url: guestToolsISO)
@@ -1022,11 +1020,77 @@ public final class VMController: NSObject, ObservableObject {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
             }
         }
+        startGuestAgentWatch()
+    }
+
+    /// For running Windows QEMU guests: reads the Akron agent version and, when it is older than the
+    /// agent this build ships, updates it in place (see `updateGuestAgent()`). Checks every 30 s for
+    /// about 15 minutes so it also catches the agent starting after a guest boot or sign-in.
+    private func startGuestAgentWatch() {
+        guestAgentWatchTask?.cancel()
+        guard record.config.osFamily.isWindows, qemuBackend != nil else { return }
+        guestAgentWatchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            for _ in 0..<30 {
+                guard !Task.isCancelled, let self, self.runtimeState == .running,
+                      let backend = self.qemuBackend else { return }
+                let rpc = backend.agentExecTCPPort
+                let coherence = backend.coherenceTCPPort
+                let version = await Task.detached(priority: .utility) {
+                    GuestAgentUpdater.agentVersion(rpcPort: rpc, coherencePort: coherence)
+                }.value
+                if let version {
+                    self.detectedGuestToolsVersion = version
+                    guard GuestAgentUpdater.isOutdated(version) else { return }
+                    if self.autoUpdateGuestAgent && self.guestAgentUpdateAttemptedFor != version {
+                        await self.updateGuestAgent()
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+            }
+        }
+    }
+
+    /// Updates the Akron agent inside a running Windows guest without a reboot: makes sure the
+    /// Guest Tools ISO has this build's agent, inserts it into the guest's spare CD drive, and asks
+    /// the running agent to start `Install-AkronGuestTools.cmd` from it. Runs at most once per
+    /// detected agent version per app session.
+    public func updateGuestAgent() async {
+        guard record.config.osFamily.isWindows, runtimeState == .running, let backend = qemuBackend else { return }
+        guestAgentUpdateAttemptedFor = detectedGuestToolsVersion ?? "unknown"
+        let iso = store.effectiveImagesDirectory.appendingPathComponent("akron-guest-tools.iso")
+        do {
+            _ = try await Task.detached(priority: .utility) {
+                try UnattendedProvisioner.ensureCurrentWindowsGuestToolsISO(at: iso)
+            }.value
+        } catch {
+            lastErrorMessage = "Guest Tools update failed: \(error.localizedDescription)"
+            return
+        }
+        // Drives that already hold akron-guest-tools.iso are still reading the old image; reopen
+        // them so no stale installer is left on any drive. Otherwise use the spare CD drive.
+        let isoPath = iso.path
+        let refreshed = await Task.detached(priority: .utility) { backend.refreshMedia(holding: isoPath) }.value
+        if !refreshed {
+            attachUSBISO(url: iso)
+        }
+        // Give Windows a moment to see the new disc before starting the installer from it.
+        try? await Task.sleep(nanoseconds: 6_000_000_000)
+        let rpc = backend.agentExecTCPPort
+        let coherence = backend.coherenceTCPPort
+        let started = await Task.detached(priority: .utility) {
+            GuestAgentUpdater.launchAgentInstaller(rpcPort: rpc, coherencePort: coherence)
+        }.value
+        if !started {
+            lastErrorMessage = "Guest Tools v\(CoherenceProtocol.currentGuestAgentVersion) is on the guest's CD drive; run Install-AkronGuestTools.cmd from it to update the agent."
+        }
     }
 
     private func stopTelemetryLoop() {
         telemetryTask?.cancel()
         telemetryTask = nil
+        guestAgentWatchTask?.cancel()
+        guestAgentWatchTask = nil
         cpuUsagePercent = 0
         cpuHistory = Array(repeating: 0, count: 30)
         memoryResidentMB = 0

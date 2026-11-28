@@ -57,6 +57,7 @@ Native macOS Virtual Machine Suite powered by **Apple Metal**, **Virtualization.
 - **Hardware TPM 2.0 (\`swtpm\`)** & **Live Physical USB 3.0 Passthrough** (\`usb-host\`)
 - **Akron Coherence Mode (\`⌃⌘C\`)** with DWM shadowless bounds, exact reversible scaling, AVF Linux/macOS support, and Guest Tools v2.3.0
 - **Mac-style copy & paste in every guest**: ⌘C/⌘V/⌘X/⌘A/⌘Z become Ctrl shortcuts, two-way clipboard on Windows 11 ARM64 via the Akron agent, Caps Lock follows the Mac
+- **Guest agents update themselves**: running Windows VMs with an older Akron agent get the new one in place, no reboot
 - **Zero-Dependency Mac Files WebDAV Server** (\`MacSharedFolderServer\`) + **VirtioFS** auto-sharing across Windows 11 & Linux
 - **Native M-Series Mac Camera & Duplex Mic** via on-demand AVFoundation USB/IP UVC 1.1 bridge + \`hda-micro\` + \`virtio-rng\`
 - **1-Click Kali Linux & Windows 11 HVF Support** with live QEMU session reattachment and deterministic shutdown watchdogs

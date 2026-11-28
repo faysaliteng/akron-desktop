@@ -181,8 +181,8 @@ AKRONCTL="/Applications/Akron Desktop.app/Contents/MacOS/akronctl"
 
 ### Build, Test & DMG Installer
 ```bash
-# Run all 22 unit & integration tests across 3 suites (AkronCore + MCP + Coherence + Converters + AutoUpdater)
-SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift test --disable-sandbox --enable-swift-testing
+# Run all 28 unit & integration tests across 4 suites (works with Command Line Tools only)
+./Scripts/run_tests.sh
 
 # Build & sign dist/Akron Desktop.app + akronctl
 ./Scripts/build_app.sh

@@ -212,7 +212,7 @@ struct VMConsoleView: View {
                                 rfbClient.clipboardSyncEnabled = controller.record.config.enableClipboardSharing
                                 rfbClient.guestAgentRPCPort = backend.agentExecTCPPort
                                 rfbClient.guestAgentCoherencePort = backend.coherenceTCPPort
-                                rfbClient.spiceClipboardProbe = { [weak backend] in backend?.isSpiceClipboardChannelOpen() }
+                                rfbClient.spiceClipboardProbe = { backend.isSpiceClipboardChannelOpen() }
                                 rfbClient.connect(unixSocketPath: backend.vncSocketURL.path)
                             }
                             .onChange(of: controller.runtimeState) { _, newState in
