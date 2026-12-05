@@ -27,12 +27,12 @@ public struct VMProject: Codable, Identifiable, Equatable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Workspace"
-        self.folderPath = try c.decodeIfPresent(String.self, forKey: .folderPath)
-        self.colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? "#10B981"
-        self.isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
-        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.id = ((try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? nil) ?? UUID()
+        self.name = ((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil) ?? "Workspace"
+        self.folderPath = ((try? c.decodeIfPresent(String.self, forKey: .folderPath)) ?? nil)
+        self.colorHex = ((try? c.decodeIfPresent(String.self, forKey: .colorHex)) ?? nil) ?? "#10B981"
+        self.isPinned = ((try? c.decodeIfPresent(Bool.self, forKey: .isPinned)) ?? nil) ?? false
+        self.createdAt = ((try? c.decodeIfPresent(Date.self, forKey: .createdAt)) ?? nil) ?? Date()
     }
 }
 
@@ -189,31 +189,31 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let def = AppPreferences()
-        self.defaultVMDirectory = try c.decodeIfPresent(String.self, forKey: .defaultVMDirectory) ?? def.defaultVMDirectory
-        self.confirmBeforeForceOff = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeForceOff) ?? def.confirmBeforeForceOff
-        self.autoSnapshotBeforeChanges = try c.decodeIfPresent(Bool.self, forKey: .autoSnapshotBeforeChanges) ?? def.autoSnapshotBeforeChanges
-        self.coherenceHideTaskbar = try c.decodeIfPresent(Bool.self, forKey: .coherenceHideTaskbar) ?? def.coherenceHideTaskbar
-        self.coherenceAutoEnterOnBoot = try c.decodeIfPresent(Bool.self, forKey: .coherenceAutoEnterOnBoot) ?? def.coherenceAutoEnterOnBoot
-        self.showCoherenceOnboarding = try c.decodeIfPresent(Bool.self, forKey: .showCoherenceOnboarding) ?? def.showCoherenceOnboarding
-        self.preventMacSleep = try c.decodeIfPresent(Bool.self, forKey: .preventMacSleep) ?? def.preventMacSleep
-        self.keepInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .keepInMenuBar) ?? def.keepInMenuBar
-        self.enableCLIRemoteControl = try c.decodeIfPresent(Bool.self, forKey: .enableCLIRemoteControl) ?? def.enableCLIRemoteControl
-        self.carbonGlossPreset = try c.decodeIfPresent(CarbonGlossPreset.self, forKey: .carbonGlossPreset) ?? def.carbonGlossPreset
-        self.accentThemeHex = try c.decodeIfPresent(UInt32.self, forKey: .accentThemeHex) ?? def.accentThemeHex
-        self.cardDensity = try c.decodeIfPresent(CardDensityPreset.self, forKey: .cardDensity) ?? def.cardDensity
-        self.shortcutOverrides = try c.decodeIfPresent([String: String].self, forKey: .shortcutOverrides) ?? def.shortcutOverrides
-        self.cpuGuardrailCores = try c.decodeIfPresent(Int.self, forKey: .cpuGuardrailCores) ?? def.cpuGuardrailCores
-        self.ramGuardrailMB = try c.decodeIfPresent(Int.self, forKey: .ramGuardrailMB) ?? def.ramGuardrailMB
-        self.diskGuardrailGB = try c.decodeIfPresent(Int.self, forKey: .diskGuardrailGB) ?? def.diskGuardrailGB
-        self.useBuiltInBrowser = try c.decodeIfPresent(Bool.self, forKey: .useBuiltInBrowser) ?? def.useBuiltInBrowser
-        self.isoDownloadDirectory = try c.decodeIfPresent(String.self, forKey: .isoDownloadDirectory) ?? def.isoDownloadDirectory
-        self.urlMirrorRules = try c.decodeIfPresent([String: String].self, forKey: .urlMirrorRules) ?? def.urlMirrorRules
-        self.projects = try c.decodeIfPresent([VMProject].self, forKey: .projects) ?? def.projects
-        self.autoCheckForUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckForUpdates) ?? def.autoCheckForUpdates
-        self.lastUpdateCheckAt = try c.decodeIfPresent(Date.self, forKey: .lastUpdateCheckAt)
-        let decodedRepo = try c.decodeIfPresent(String.self, forKey: .githubReleaseRepo) ?? def.githubReleaseRepo
+        self.defaultVMDirectory = ((try? c.decodeIfPresent(String.self, forKey: .defaultVMDirectory)) ?? nil) ?? def.defaultVMDirectory
+        self.confirmBeforeForceOff = ((try? c.decodeIfPresent(Bool.self, forKey: .confirmBeforeForceOff)) ?? nil) ?? def.confirmBeforeForceOff
+        self.autoSnapshotBeforeChanges = ((try? c.decodeIfPresent(Bool.self, forKey: .autoSnapshotBeforeChanges)) ?? nil) ?? def.autoSnapshotBeforeChanges
+        self.coherenceHideTaskbar = ((try? c.decodeIfPresent(Bool.self, forKey: .coherenceHideTaskbar)) ?? nil) ?? def.coherenceHideTaskbar
+        self.coherenceAutoEnterOnBoot = ((try? c.decodeIfPresent(Bool.self, forKey: .coherenceAutoEnterOnBoot)) ?? nil) ?? def.coherenceAutoEnterOnBoot
+        self.showCoherenceOnboarding = ((try? c.decodeIfPresent(Bool.self, forKey: .showCoherenceOnboarding)) ?? nil) ?? def.showCoherenceOnboarding
+        self.preventMacSleep = ((try? c.decodeIfPresent(Bool.self, forKey: .preventMacSleep)) ?? nil) ?? def.preventMacSleep
+        self.keepInMenuBar = ((try? c.decodeIfPresent(Bool.self, forKey: .keepInMenuBar)) ?? nil) ?? def.keepInMenuBar
+        self.enableCLIRemoteControl = ((try? c.decodeIfPresent(Bool.self, forKey: .enableCLIRemoteControl)) ?? nil) ?? def.enableCLIRemoteControl
+        self.carbonGlossPreset = ((try? c.decodeIfPresent(CarbonGlossPreset.self, forKey: .carbonGlossPreset)) ?? nil) ?? def.carbonGlossPreset
+        self.accentThemeHex = ((try? c.decodeIfPresent(UInt32.self, forKey: .accentThemeHex)) ?? nil) ?? def.accentThemeHex
+        self.cardDensity = ((try? c.decodeIfPresent(CardDensityPreset.self, forKey: .cardDensity)) ?? nil) ?? def.cardDensity
+        self.shortcutOverrides = ((try? c.decodeIfPresent([String: String].self, forKey: .shortcutOverrides)) ?? nil) ?? def.shortcutOverrides
+        self.cpuGuardrailCores = ((try? c.decodeIfPresent(Int.self, forKey: .cpuGuardrailCores)) ?? nil) ?? def.cpuGuardrailCores
+        self.ramGuardrailMB = ((try? c.decodeIfPresent(Int.self, forKey: .ramGuardrailMB)) ?? nil) ?? def.ramGuardrailMB
+        self.diskGuardrailGB = ((try? c.decodeIfPresent(Int.self, forKey: .diskGuardrailGB)) ?? nil) ?? def.diskGuardrailGB
+        self.useBuiltInBrowser = ((try? c.decodeIfPresent(Bool.self, forKey: .useBuiltInBrowser)) ?? nil) ?? def.useBuiltInBrowser
+        self.isoDownloadDirectory = ((try? c.decodeIfPresent(String.self, forKey: .isoDownloadDirectory)) ?? nil) ?? def.isoDownloadDirectory
+        self.urlMirrorRules = ((try? c.decodeIfPresent([String: String].self, forKey: .urlMirrorRules)) ?? nil) ?? def.urlMirrorRules
+        self.projects = ((try? c.decodeIfPresent([VMProject].self, forKey: .projects)) ?? nil) ?? def.projects
+        self.autoCheckForUpdates = ((try? c.decodeIfPresent(Bool.self, forKey: .autoCheckForUpdates)) ?? nil) ?? def.autoCheckForUpdates
+        self.lastUpdateCheckAt = ((try? c.decodeIfPresent(Date.self, forKey: .lastUpdateCheckAt)) ?? nil)
+        let decodedRepo = ((try? c.decodeIfPresent(String.self, forKey: .githubReleaseRepo)) ?? nil) ?? def.githubReleaseRepo
         self.githubReleaseRepo = (decodedRepo == "akronlogic/akron-desktop") ? "faysaliteng/akron-desktop" : decodedRepo
-        self.autoUpdateGuestTools = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateGuestTools) ?? def.autoUpdateGuestTools
+        self.autoUpdateGuestTools = ((try? c.decodeIfPresent(Bool.self, forKey: .autoUpdateGuestTools)) ?? nil) ?? def.autoUpdateGuestTools
     }
 
     public static func formatDuration(_ seconds: Double) -> String {

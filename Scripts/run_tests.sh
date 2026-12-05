@@ -28,4 +28,4 @@ fi
 
 mkdir -p /tmp/akron-swift-tmp/clang /tmp/akron-swift-home
 HOME=/tmp/akron-swift-home TMPDIR=/tmp/akron-swift-tmp CLANG_MODULE_CACHE_PATH=/tmp/akron-swift-tmp/clang \
-    swift test --disable-sandbox "${EXTRA[@]}" "$@"
+    swift test --disable-sandbox ${EXTRA[@]+"${EXTRA[@]}"} "$@"

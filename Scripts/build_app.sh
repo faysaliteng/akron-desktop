@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-1.0.1}"
+VERSION="${1:-$(tr -d "[:space:]" < "$ROOT_DIR/VERSION")}"
 VERSION="${VERSION#v}"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/Akron Desktop.app"

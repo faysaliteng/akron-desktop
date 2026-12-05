@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-1.0.0}"
+VERSION="${1:-$(tr -d "[:space:]" < "$ROOT_DIR/VERSION")}"
 TAG="v${VERSION}"
 REPO_NAME="${AKRON_GITHUB_REPO:-akron-desktop}"
 

@@ -10,6 +10,9 @@ final class AkronAppDelegate: NSObject, NSApplicationDelegate {
 
     override init() {
         super.init()
+        // A guest/client dropping a TCP connection mid-send() must never kill the whole app
+        // (and every VM session with it) via SIGPIPE.
+        signal(SIGPIPE, SIG_IGN)
         UserDefaults.standard.set(false, forKey: "NSQuitAlwaysKeepsWindows")
     }
 
@@ -59,9 +62,29 @@ final class AkronAppDelegate: NSObject, NSApplicationDelegate {
             return .terminateNow
         }
 
+        // Quitting used to hard power-off every running VM after 6 s (stopAndWait -> forceStop),
+        // which can corrupt guest disks. Ask first, then shut the guests down properly.
+        let names = active.map { $0.record.config.name }.joined(separator: ", ")
+        let alert = NSAlert()
+        alert.messageText = active.count == 1 ? "A virtual machine is still running" : "\(active.count) virtual machines are still running"
+        alert.informativeText = "\(names) will be shut down before Akron Desktop quits. Unsaved work inside the guest may be lost."
+        alert.addButton(withTitle: "Shut Down and Quit")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            return .terminateCancel
+        }
+
         Task { @MainActor in
             appState.coherenceManager.exitAllCoherence()
             for controller in active {
+                controller.requestGracefulStop()
+            }
+            // requestGracefulStop escalates to a force-off after 90 s on its own.
+            let deadline = Date().addingTimeInterval(100)
+            while active.contains(where: { $0.runtimeState.isActive }) && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            for controller in active where controller.runtimeState.isActive {
                 await controller.stopAndWait(timeoutSeconds: 6.0)
             }
             SleepAssertionManager.shared.setPreventSleep(false)

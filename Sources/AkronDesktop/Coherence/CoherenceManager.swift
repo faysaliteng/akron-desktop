@@ -64,8 +64,8 @@ final class CoherenceAgentTransport: @unchecked Sendable {
         activeFD = -1
         lock.unlock()
         if fd >= 0 {
+            // The reader loop closes the descriptor; closing it here as well was a double close.
             Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
         }
     }
 

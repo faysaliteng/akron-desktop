@@ -219,6 +219,12 @@ struct VMSettingsView: View {
                 Spacer()
                 Button("Save Changes") {
                     syncNetworkMode()
+                    // Guest Tools buttons in this sheet write the ISO path straight to disk; keep that
+                    // unless the user edited the field themselves.
+                    if draft.additionalISOPath == record.config.additionalISOPath,
+                       let latest = try? appState.store.reloadRecord(at: record.bundleURL) {
+                        draft.additionalISOPath = latest.config.additionalISOPath
+                    }
                     appState.updateConfig(draft, for: record.bundleURL)
                     controller?.updateSharedFolders(enableMacFiles: draft.enableMacFilesSharing, customShares: draft.sharedFolders)
                     dismiss()

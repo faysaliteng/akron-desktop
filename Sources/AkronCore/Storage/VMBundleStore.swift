@@ -181,7 +181,17 @@ public final class VMBundleStore {
                 return defaults
             }
             let data = try Data(contentsOf: preferencesURL)
-            return try decoder.decode(AppPreferences.self, from: data)
+            do {
+                return try decoder.decode(AppPreferences.self, from: data)
+            } catch {
+                // Keep the unreadable file instead of letting the caller overwrite it with defaults
+                // (projects, mirror rules and custom folders would otherwise be lost for good).
+                let stamp = Int(Date().timeIntervalSince1970)
+                let backup = preferencesURL.deletingLastPathComponent()
+                    .appendingPathComponent("preferences.corrupt-\(stamp).json")
+                try? fileManager.copyItem(at: preferencesURL, to: backup)
+                throw error
+            }
         } catch {
             return AppPreferences(
                 defaultVMDirectory: vmsDirectory.path,
@@ -516,38 +526,45 @@ public final class VMBundleStore {
             throw VMBundleError.snapshotNotFound(snapshotID.uuidString)
         }
 
+        // Copy every snapshot item beside its live counterpart first, then swap them in. The old
+        // code deleted the live disk before copying, so a failed copy (disk full, I/O error on the
+        // external volume) left the VM with no disk at all, and TPM copy errors were ignored.
+        let pairs: [(snap: URL, live: URL)] = [
+            (snapDisk, Self.diskURL(in: bundleURL)),
+            (snapDir.appendingPathComponent("efi_nvram.bin"), Self.efiNVRAMURL(in: bundleURL)),
+            (snapDir.appendingPathComponent("efi_vars_qemu.fd"), Self.qemuEFIVarsURL(in: bundleURL)),
+            (snapDir.appendingPathComponent("tpm"), Self.tpmDirectoryURL(in: bundleURL))
+        ].filter { fileManager.fileExists(atPath: $0.snap.path) }
+
+        var staged: [(tmp: URL, live: URL)] = []
+        do {
+            for pair in pairs {
+                let tmp = pair.live.deletingLastPathComponent()
+                    .appendingPathComponent(".restore-\(UUID().uuidString)-\(pair.live.lastPathComponent)")
+                try fileManager.copyItem(at: pair.snap, to: tmp)
+                staged.append((tmp, pair.live))
+            }
+        } catch {
+            for item in staged { try? fileManager.removeItem(at: item.tmp) }
+            throw error
+        }
+
         clearSavedState(in: bundleURL)
-
+        for item in staged {
+            // Plain renames within one folder work on every filesystem (APFS, HFS+, exFAT).
+            let old = item.live.deletingLastPathComponent()
+                .appendingPathComponent(".restore-old-\(UUID().uuidString)-\(item.live.lastPathComponent)")
+            let hadLive = fileManager.fileExists(atPath: item.live.path)
+            if hadLive { try fileManager.moveItem(at: item.live, to: old) }
+            do {
+                try fileManager.moveItem(at: item.tmp, to: item.live)
+            } catch {
+                if hadLive { try? fileManager.moveItem(at: old, to: item.live) }
+                throw error
+            }
+            if hadLive { try? fileManager.removeItem(at: old) }
+        }
         let liveDisk = Self.diskURL(in: bundleURL)
-        if fileManager.fileExists(atPath: liveDisk.path) {
-            try fileManager.removeItem(at: liveDisk)
-        }
-        try fileManager.copyItem(at: snapDisk, to: liveDisk)
-
-        let snapEFI = snapDir.appendingPathComponent("efi_nvram.bin")
-        let liveEFI = Self.efiNVRAMURL(in: bundleURL)
-        if fileManager.fileExists(atPath: snapEFI.path) {
-            if fileManager.fileExists(atPath: liveEFI.path) {
-                try fileManager.removeItem(at: liveEFI)
-            }
-            try fileManager.copyItem(at: snapEFI, to: liveEFI)
-        }
-        let snapQemuEFI = snapDir.appendingPathComponent("efi_vars_qemu.fd")
-        let liveQemuEFI = Self.qemuEFIVarsURL(in: bundleURL)
-        if fileManager.fileExists(atPath: snapQemuEFI.path) {
-            if fileManager.fileExists(atPath: liveQemuEFI.path) {
-                try fileManager.removeItem(at: liveQemuEFI)
-            }
-            try fileManager.copyItem(at: snapQemuEFI, to: liveQemuEFI)
-        }
-        let snapTPM = snapDir.appendingPathComponent("tpm")
-        let liveTPM = Self.tpmDirectoryURL(in: bundleURL)
-        if fileManager.fileExists(atPath: snapTPM.path) {
-            if fileManager.fileExists(atPath: liveTPM.path) {
-                try? fileManager.removeItem(at: liveTPM)
-            }
-            try? fileManager.copyItem(at: snapTPM, to: liveTPM)
-        }
 
         if let attrs = try? fileManager.attributesOfItem(atPath: liveDisk.path),
            let size = attrs[.size] as? UInt64 {
@@ -629,7 +646,8 @@ public final class VMBundleStore {
     }
 
     private func sanitizeFilename(_ name: String) -> String {
-        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        // "," is also unsafe: QEMU and swtpm split their option strings on commas.
+        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>,")
         let parts = name.components(separatedBy: invalid).filter { !$0.isEmpty }
         let joined = parts.joined(separator: "-").trimmingCharacters(in: .whitespacesAndNewlines)
         return joined.isEmpty ? "AkronVM" : joined

@@ -287,9 +287,16 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         }
 
         let pflashSize: Int64 = 67_108_864
-        let codePath = try ensurePFlashCode(source: firmware.code, expectedBytes: pflashSize)
+        let codePath: URL
         let varsURL = VMBundleStore.qemuEFIVarsURL(in: bundleURL)
-        try ensurePFlashVars(at: varsURL, template: firmware.vars, expectedBytes: pflashSize)
+        do {
+            codePath = try ensurePFlashCode(source: firmware.code, expectedBytes: pflashSize)
+            try ensurePFlashVars(at: varsURL, template: firmware.vars, expectedBytes: pflashSize)
+        } catch {
+            // swtpm, the camera and the WebDAV servers are already running; don't orphan them.
+            stopSwtpmDaemon()
+            throw error
+        }
 
         let consoleLogURL = VMBundleStore.consoleLogURL(in: bundleURL)
         if !fm.fileExists(atPath: consoleLogURL.path) {
@@ -347,7 +354,9 @@ public final class QEMUHVFBackend: @unchecked Sendable {
             do {
                 try self.waitForSocketAndVerifyQMP(timeoutSeconds: incomingMigrationURL != nil ? 35.0 : 8.0)
                 if let migURL = incomingMigrationURL {
-                    let deadline = Date().addingTimeInterval(45.0)
+                    // Large RAM images on an external drive can take minutes to decompress; keep
+                    // polling while QEMU is alive instead of declaring "running" after 45 s.
+                    let deadline = Date().addingTimeInterval(900.0)
                     while Date() < deadline && proc.isRunning {
                         let statusResp = (try? self.sendRawQMP(#"{"execute":"query-status"}"#)) ?? ""
                         if statusResp.contains(#""inmigrate""#) {
@@ -383,7 +392,21 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         try sendQMPCommand(execute: "cont")
     }
 
-    public func suspend(to stateURL: URL) throws {
+    public func suspend(to stateURL: URL, resumeOnFailure: Bool = true) throws {
+        do {
+            try performSuspend(to: stateURL)
+        } catch {
+            // Never leave the guest frozen behind a failed save: cancel the migration and resume.
+            _ = try? sendQMPCommand(execute: "migrate_cancel")
+            try? FileManager.default.removeItem(at: stateURL)
+            if resumeOnFailure {
+                _ = try? sendQMPCommand(execute: "cont")
+            }
+            throw error
+        }
+    }
+
+    private func performSuspend(to stateURL: URL) throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: stateURL.path) {
             try fm.removeItem(at: stateURL)
@@ -773,8 +796,8 @@ public final class QEMUHVFBackend: @unchecked Sendable {
             "-m", "\(max(512, config.memoryMB))M",
             "-rtc", (config.osFamily.isWindows ? "base=localtime" : "base=utc"),
             "-nodefaults",
-            "-drive", "if=pflash,format=raw,unit=0,file=\(codePath),readonly=on",
-            "-drive", "if=pflash,format=raw,unit=1,file=\(varsPath)"
+            "-drive", "if=pflash,format=raw,unit=0,file=\(Self.qemuOpt(codePath)),readonly=on",
+            "-drive", "if=pflash,format=raw,unit=1,file=\(Self.qemuOpt(varsPath))"
         ]
 
         // Display: once Windows has viogpudo.sys installed (or on non-Windows), expose pure widescreen virtio-gpu
@@ -865,7 +888,7 @@ public final class QEMUHVFBackend: @unchecked Sendable {
 
         // Primary hot-swappable optical CD-ROM (`scsicd_hot0`)
         if hasPrimaryISO {
-            args += ["-drive", "id=cdhot0,file=\(trimmedPrimaryISO),if=none,media=cdrom,readonly=on,format=raw,file.locking=off"]
+            args += ["-drive", "id=cdhot0,file=\(Self.qemuOpt(trimmedPrimaryISO)),if=none,media=cdrom,readonly=on,format=raw,file.locking=off"]
         } else {
             args += ["-drive", "id=cdhot0,if=none,media=cdrom,readonly=on"]
         }
@@ -884,7 +907,7 @@ public final class QEMUHVFBackend: @unchecked Sendable {
             let driveID = "iso_extra\(idx)"
             let botID = "cdbot_extra\(idx)"
             args += [
-                "-drive", "id=\(driveID),file=\(isoPath),if=none,media=cdrom,readonly=on,format=raw,file.locking=off",
+                "-drive", "id=\(driveID),file=\(Self.qemuOpt(isoPath)),if=none,media=cdrom,readonly=on,format=raw,file.locking=off",
                 "-device", "usb-bot,id=\(botID),bus=xhci0.0",
                 "-device", "scsi-cd,bus=\(botID).0,drive=\(driveID)"
             ]
@@ -930,7 +953,7 @@ public final class QEMUHVFBackend: @unchecked Sendable {
             let fatPrefix = share.readOnly ? "fat:" : "fat:rw:"
             let driveID = "vvfat\(idx)"
             args += [
-                "-drive", "id=\(driveID),file=\(fatPrefix)\(share.hostPath),format=raw,if=none",
+                "-drive", "id=\(driveID),file=\(fatPrefix)\(Self.qemuOpt(share.hostPath)),format=raw,if=none",
                 "-device", "usb-storage,drive=\(driveID),bus=xhci0.0"
             ]
         }
@@ -963,7 +986,7 @@ public final class QEMUHVFBackend: @unchecked Sendable {
 
         if config.enableSerialConsole {
             args += [
-                "-chardev", "file,id=charserial0,path=\(consoleLogPath),append=on",
+                "-chardev", "file,id=charserial0,path=\(Self.qemuOpt(consoleLogPath)),append=on",
                 "-serial", "chardev:charserial0"
             ]
         }
@@ -992,7 +1015,7 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         bootIndex: Int?,
         nvmeSerial: String
     ) {
-        var driveSpec = "id=\(id),file=\(path),if=none,format=raw,cache=\(cacheMode)"
+        var driveSpec = "id=\(id),file=\(Self.qemuOpt(path)),if=none,format=raw,cache=\(cacheMode)"
         if readOnly {
             driveSpec += ",readonly=on"
         }
@@ -1008,6 +1031,11 @@ public final class QEMUHVFBackend: @unchecked Sendable {
     }
 
     // MARK: - Firmware Helpers
+
+    /// QEMU splits option values on ","; a literal comma in a path must be doubled.
+    static func qemuOpt(_ value: String) -> String {
+        value.replacingOccurrences(of: ",", with: ",,")
+    }
 
     private func ensurePFlashCode(source: URL, expectedBytes: Int64) throws -> URL {
         let attrs = try FileManager.default.attributesOfItem(atPath: source.path)
@@ -1273,11 +1301,14 @@ public final class QEMUHVFBackend: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(2.5)
         while !fm.fileExists(atPath: swtpmSocketURL.path) && Date() < deadline {
             if !proc.isRunning {
+                stopSwtpmDaemon()
                 throw QEMUHVFError.launchFailed("swtpm TPM 2.0 emulator failed to start.")
             }
             Thread.sleep(forTimeInterval: 0.03)
         }
         guard fm.fileExists(atPath: swtpmSocketURL.path) else {
+            // Without QEMU ever connecting, swtpm's "terminate" never fires: stop it here.
+            stopSwtpmDaemon()
             throw QEMUHVFError.socketTimeout("Timed out waiting for swtpm socket at \(swtpmSocketURL.path).")
         }
     }

@@ -5,6 +5,7 @@ import AkronCore
 @main
 struct AkronCLI {
     static func main() async {
+        signal(SIGPIPE, SIG_IGN)
         let rawArgs = Array(CommandLine.arguments.dropFirst())
         let (storeURL, args) = extractStoreOption(from: rawArgs)
         let store = storeURL.map { VMBundleStore(rootDirectory: $0) } ?? VMBundleStore()
@@ -674,7 +675,8 @@ struct AkronCLI {
             }
         } else if controller.runtimeState.isActive {
             controller.requestGracefulStop()
-            for _ in 0..<40 {
+            // Give the guest OS a real chance to shut down (Windows/Linux often need 10-60 s).
+            for _ in 0..<360 {
                 if !controller.runtimeState.isActive { break }
                 try await Task.sleep(nanoseconds: 250_000_000)
             }

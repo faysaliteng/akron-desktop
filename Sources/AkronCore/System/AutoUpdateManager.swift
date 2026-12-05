@@ -259,17 +259,32 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
         stripQuarantine(at: stagedAppURL)
         try verifyCodeSignature(of: stagedAppURL)
         let fm = FileManager.default
-        if fm.fileExists(atPath: targetAppURL.path) {
-            try fm.removeItem(at: targetAppURL)
+        if let staged = bundleVersion(of: stagedAppURL),
+           let installed = bundleVersion(of: targetAppURL),
+           staged < installed {
+            throw AutoUpdateError.invalidResponse("Refusing to replace v\(installed) with older v\(staged).")
         }
+        // Copy next to the target first and only swap once the copy is complete and verified, so a
+        // failed or interrupted copy (e.g. the external update volume going away) never leaves the
+        // Mac with no app installed. The old bundle is removed afterwards: exactly one copy remains.
+        let newURL = targetAppURL.deletingLastPathComponent().appendingPathComponent(".\(targetAppURL.lastPathComponent).new")
+        try? fm.removeItem(at: newURL)
         let copy = Process()
         copy.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        copy.arguments = [stagedAppURL.path, targetAppURL.path]
+        copy.arguments = [stagedAppURL.path, newURL.path]
         try copy.run()
         copy.waitUntilExit()
         guard copy.terminationStatus == 0 else {
+            try? fm.removeItem(at: newURL)
             throw AutoUpdateError.invalidResponse("Failed copying updated app into \(targetAppURL.path).")
         }
+        try verifyCodeSignature(of: newURL)
+        if fm.fileExists(atPath: targetAppURL.path) {
+            _ = try fm.replaceItemAt(targetAppURL, withItemAt: newURL)
+        } else {
+            try fm.moveItem(at: newURL, to: targetAppURL)
+        }
+        removeStagedUpdate(stagedAppURL)
         let lsreg = Process()
         lsreg.executableURL = URL(fileURLWithPath: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
         lsreg.arguments = ["-f", targetAppURL.path]
@@ -292,13 +307,34 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
 
         let pid = ProcessInfo.processInfo.processIdentifier
         let scriptURL = FileManager.default.temporaryDirectory.appendingPathComponent("akron_relaunch_\(pid).sh")
+        if let staged = Self.bundleVersion(of: stagedAppURL),
+           let installed = Self.bundleVersion(of: currentApp),
+           staged < installed {
+            throw AutoUpdateError.invalidResponse("Refusing to replace v\(installed) with older v\(staged).")
+        }
+        let stagedDir = Self.stagedDirectory(containing: stagedAppURL)
+        // Swap only after the new copy is complete and verified; on any failure the existing app is
+        // kept and relaunched. The staged copy is deleted afterwards so no second app stays on disk.
         let script = """
         #!/bin/bash
+        APP=\(Self.shellQuote(currentApp.path))
+        NEW="$(dirname "$APP")/.$(basename "$APP").new"
+        OLD="$(dirname "$APP")/.$(basename "$APP").old"
         while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
-        rm -rf "\(currentApp.path)"
-        ditto "\(stagedAppURL.path)" "\(currentApp.path)"
-        /usr/bin/xattr -dr com.apple.quarantine "\(currentApp.path)" 2>/dev/null || true
-        open -a "\(currentApp.path)"
+        rm -rf "$NEW" "$OLD"
+        if ditto \(Self.shellQuote(stagedAppURL.path)) "$NEW" && /usr/bin/codesign --verify --deep --strict "$NEW" 2>/dev/null; then
+            /usr/bin/xattr -dr com.apple.quarantine "$NEW" 2>/dev/null || true
+            if mv "$APP" "$OLD" && mv "$NEW" "$APP"; then
+                rm -rf "$OLD"
+            else
+                [ -d "$APP" ] || mv "$OLD" "$APP"
+                rm -rf "$NEW"
+            fi
+        else
+            rm -rf "$NEW"
+        fi
+        \(stagedDir.map { "rm -rf \(Self.shellQuote($0.path))" } ?? "")
+        open -a "$APP"
         rm -f "$0"
         """
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
@@ -307,6 +343,58 @@ public final class AutoUpdateManager: NSObject, ObservableObject {
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
         proc.arguments = [scriptURL.path]
         try proc.run()
+    }
+
+    /// Reads CFBundleShortVersionString from an .app bundle on disk.
+    public nonisolated static func bundleVersion(of appURL: URL) -> SemanticVersion? {
+        let plist = appURL.appendingPathComponent("Contents/Info.plist")
+        guard let dict = NSDictionary(contentsOf: plist),
+              let ver = dict["CFBundleShortVersionString"] as? String else { return nil }
+        return SemanticVersion(string: ver)
+    }
+
+    private nonisolated static func stagedDirectory(containing stagedAppURL: URL) -> URL? {
+        let dir = stagedAppURL.deletingLastPathComponent()
+        return dir.lastPathComponent.hasPrefix("staged-") ? dir : nil
+    }
+
+    private nonisolated static func removeStagedUpdate(_ stagedAppURL: URL) {
+        if let dir = stagedDirectory(containing: stagedAppURL) {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    private nonisolated static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Deletes leftover update payloads (staged-*/backup-* app copies and downloaded archives) whose
+    /// version is not newer than the running app, so old full app copies never accumulate on disk.
+    /// Returns the removed paths.
+    @discardableResult
+    public nonisolated static func pruneUpdateCache(currentVersion: String, in updatesDir: URL? = nil) -> [URL] {
+        let fm = FileManager.default
+        let dir = updatesDir ?? VMBundleStore.defaultRootDirectory.appendingPathComponent("Updates", isDirectory: true)
+        guard let current = SemanticVersion(string: currentVersion),
+              let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return [] }
+        var removed: [URL] = []
+        for item in items {
+            let name = item.lastPathComponent
+            var version: SemanticVersion?
+            if name.hasPrefix("staged-") || name.hasPrefix("backup-") {
+                // staged-1.0.1, backup-1.0.2-202611290013
+                let rest = name.split(separator: "-").dropFirst().first.map(String.init) ?? ""
+                version = SemanticVersion(string: rest)
+            } else if name.hasPrefix("Akron-Desktop-v"), ["zip", "dmg"].contains(item.pathExtension.lowercased()) {
+                let rest = name.dropFirst("Akron-Desktop-v".count)
+                version = SemanticVersion(string: String(rest.split(separator: "-").first ?? ""))
+            } else {
+                continue
+            }
+            guard let v = version, v <= current else { continue }
+            if (try? fm.removeItem(at: item)) != nil { removed.append(item) }
+        }
+        return removed
     }
 
     private nonisolated static func stripQuarantine(at url: URL) {

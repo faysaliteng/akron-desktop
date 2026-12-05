@@ -537,6 +537,40 @@ struct ProductionSystemsTests {
         #expect(roPut.status == 403)
         let roDel = try webdav("DELETE", "/DavWWWRoot/RO/readme.txt")
         #expect(roDel.status == 403)
+
+        // 7. Encoded "/" must not escape the share root (read the RO file through the RW share).
+        let escape = try webdav("GET", "/DavWWWRoot/Work/..%2FReadOnlyShare%2Freadme.txt")
+        #expect(escape.status == 403)
+        let escapePut = try webdav("PUT", "/DavWWWRoot/Work/..%2FReadOnlyShare%2Fpwned.txt", body: Data("x".utf8))
+        #expect(escapePut.status == 403)
+        #expect(!FileManager.default.fileExists(atPath: roDir.appendingPathComponent("pwned.txt").path))
+
+        // 8. "+" is a literal plus, and PUT never replaces a whole folder.
+        let plusPut = try webdav("PUT", "/DavWWWRoot/Work/C++.txt", body: Data("cpp".utf8))
+        #expect(plusPut.status == 201)
+        #expect(FileManager.default.fileExists(atPath: rwDir.appendingPathComponent("C++.txt").path))
+        try FileManager.default.createDirectory(at: rwDir.appendingPathComponent("Folder"), withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: rwDir.appendingPathComponent("Folder/keep.txt"))
+        let dirPut = try webdav("PUT", "/DavWWWRoot/Work/Folder", body: Data("x".utf8))
+        #expect(dirPut.status == 405)
+        #expect(FileManager.default.fileExists(atPath: rwDir.appendingPathComponent("Folder/keep.txt").path))
+    }
+
+    @Test("Update cache pruning removes old staged/backup app copies and archives, keeps newer ones")
+    func updateCachePruning() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fm = FileManager.default
+        for name in ["staged-1.0.1", "backup-1.0.2-202611290013", "staged-1.0.7"] {
+            try fm.createDirectory(at: dir.appendingPathComponent("\(name)/Akron Desktop.app"), withIntermediateDirectories: true)
+        }
+        for name in ["Akron-Desktop-v1.0.1-macOS-arm64.zip", "Akron-Desktop-v1.0.7-macOS-arm64.zip", "akron-guest-tools-2.2.0-backup.iso"] {
+            try Data().write(to: dir.appendingPathComponent(name))
+        }
+        let removed = AutoUpdateManager.pruneUpdateCache(currentVersion: "1.0.6", in: dir)
+        #expect(Set(removed.map(\.lastPathComponent)) == ["staged-1.0.1", "backup-1.0.2-202611290013", "Akron-Desktop-v1.0.1-macOS-arm64.zip"])
+        let left = Set(try fm.contentsOfDirectory(atPath: dir.path))
+        #expect(left == ["staged-1.0.7", "Akron-Desktop-v1.0.7-macOS-arm64.zip", "akron-guest-tools-2.2.0-backup.iso"])
     }
 
     @Test("VMConfigurationBuilder exposes VirtioFS akron-share on Alpine/Linux and VMController shuts down cleanly")

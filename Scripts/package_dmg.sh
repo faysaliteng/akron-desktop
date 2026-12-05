@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-1.0.1}"
+VERSION="${1:-$(tr -d "[:space:]" < "$ROOT_DIR/VERSION")}"
+VERSION="${VERSION#v}"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/Akron Desktop.app"
 DMG_PATH="$DIST_DIR/Akron-Desktop-v${VERSION}-macOS-arm64.dmg"
@@ -15,9 +16,16 @@ APPCAST_PATH="$DIST_DIR/appcast.xml"
 # Install cleanly into /Applications when writable so Spotlight/Launchpad always run the newest build
 if [[ -w /Applications ]]; then
     echo "==> Updating /Applications/Akron Desktop.app..."
-    rm -rf "/Applications/Akron Desktop.app"
-    ditto "$APP_DIR" "/Applications/Akron Desktop.app"
-    codesign --verify --deep --strict "/Applications/Akron Desktop.app"
+    # Copy beside the old app, verify, then swap: never leaves /Applications without the app,
+    # and never leaves a second copy behind.
+    NEW_APP="/Applications/.Akron Desktop.app.new"
+    OLD_APP="/Applications/.Akron Desktop.app.old"
+    rm -rf "$NEW_APP" "$OLD_APP"
+    ditto "$APP_DIR" "$NEW_APP"
+    codesign --verify --deep --strict "$NEW_APP"
+    if [[ -d "/Applications/Akron Desktop.app" ]]; then mv "/Applications/Akron Desktop.app" "$OLD_APP"; fi
+    mv "$NEW_APP" "/Applications/Akron Desktop.app"
+    rm -rf "$OLD_APP"
 fi
 
 echo "==> Packaging ZIP archive ($ZIP_PATH)..."

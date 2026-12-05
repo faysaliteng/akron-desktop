@@ -476,11 +476,15 @@ public final class MacSharedFolderServer: @unchecked Sendable {
         let rawSegments = pathPart.split(separator: "/", omittingEmptySubsequences: true)
         var decodedSegments: [String] = []
         for rawSeg in rawSegments {
-            let unescaped = String(rawSeg).replacingOccurrences(of: "+", with: " ")
-            guard let decoded = unescaped.removingPercentEncoding else {
+            // WebDAV paths are RFC 3986 percent-encoded; "+" is a literal plus (not a space) and the
+            // listing's hrefs never encode it, so decoding it as a space broke files like "C++.txt".
+            guard let decoded = String(rawSeg).removingPercentEncoding else {
                 return .badRequest
             }
             if decoded.contains("\0") { return .badRequest }
+            // A segment that decodes to contain a separator (e.g. "..%2F..%2Fetc") would escape
+            // the share root once appended to a file URL.
+            if decoded.contains("/") || decoded.contains("\\") { return .forbidden }
             if decoded == ".." { return .forbidden }
             if decoded == "." || decoded.isEmpty { continue }
             decodedSegments.append(decoded)
@@ -506,6 +510,13 @@ public final class MacSharedFolderServer: @unchecked Sendable {
         var resolvedURL = share.hostURL
         for comp in subComponents {
             resolvedURL = resolvedURL.appendingPathComponent(comp, isDirectory: false)
+        }
+
+        // Defence in depth: the resolved path must stay inside the share root.
+        let rootPath = share.hostURL.standardizedFileURL.path
+        let resolvedPath = resolvedURL.standardizedFileURL.path
+        guard resolvedPath == rootPath || resolvedPath.hasPrefix(rootPath.hasSuffix("/") ? rootPath : rootPath + "/") else {
+            return .forbidden
         }
 
         let hrefComponents = [share.name] + subComponents
@@ -802,7 +813,13 @@ public final class MacSharedFolderServer: @unchecked Sendable {
                 return "409 Conflict"
             }
 
-            let existed = fm.fileExists(atPath: url.path)
+            var targetIsDir: ObjCBool = false
+            let existed = fm.fileExists(atPath: url.path, isDirectory: &targetIsDir)
+            if existed && targetIsDir.boolValue {
+                // PUT must never replace a whole folder (it used to removeItem() the directory tree).
+                _ = drainRequestBody(headers: req.headers, fd: fd, carryBuffer: &carryBuffer)
+                return "405 Method Not Allowed"
+            }
             let tmpURL = parent.appendingPathComponent(".akron-put-\(UUID().uuidString).tmp")
             fm.createFile(atPath: tmpURL.path, contents: nil)
             guard let outHandle = try? FileHandle(forWritingTo: tmpURL) else {

@@ -87,12 +87,25 @@ public final class VMController: NSObject, ObservableObject {
         if runtimeState == .saving {
             return
         }
+        let wasRestoring = (runtimeState == .restoring)
+        // QEMU exited outside of a save: any state.qemumig left behind is stale (the guest ran
+        // and changed its disk since) or failed to load. Restoring it later would corrupt the
+        // guest filesystem, so drop it and cold boot next time.
+        if record.hasSavedState {
+            store.clearSavedState(in: record.bundleURL)
+            if let reloaded = try? store.reloadRecord(at: record.bundleURL) {
+                record = reloaded
+            }
+        }
         if status != 0 {
-            let msg = stderrText.isEmpty ? "QEMU HVF exited with status \(status)." : stderrText
+            var msg = stderrText.isEmpty ? "QEMU HVF exited with status \(status)." : stderrText
+            if wasRestoring {
+                msg = "Could not restore the suspended state, so it was discarded; the VM will cold boot next time. " + msg
+            }
             lastErrorMessage = msg
             runtimeState = .error(msg)
         } else {
-            runtimeState = record.hasSavedState ? .suspended : .stopped
+            runtimeState = .stopped
         }
         onDidBecomeInactive?(record.id)
     }
@@ -202,6 +215,9 @@ public final class VMController: NSObject, ObservableObject {
         backend.onRunning = { [weak self] in
             Task { @MainActor in
                 guard let self, self.qemuBackend === backend else { return }
+                // A Shut Down clicked while booting/resuming must not be overwritten with .running
+                // (that also defeated the force-off watchdog, which only fires in .stopping).
+                guard self.runtimeState == .starting || self.runtimeState == .restoring else { return }
                 self.runtimeState = .running
                 self.markStartedTimestamp()
                 if let reloaded = try? self.store.reloadRecord(at: self.record.bundleURL) {
@@ -334,6 +350,7 @@ public final class VMController: NSObject, ObservableObject {
     /// Pauses the VM, saves memory + device state (`state.qemumig` or `state.vzsave`), and stops the process.
     public func suspend() {
         if let backend = qemuBackend, runtimeState == .running || runtimeState == .paused {
+            let previousState = runtimeState
             try? captureThumbnailFromQEMU()
             runtimeState = .saving
             stopTelemetryLoop()
@@ -341,7 +358,7 @@ public final class VMController: NSObject, ObservableObject {
             let bundleURL = record.bundleURL
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 do {
-                    try backend.suspend(to: stateURL)
+                    try backend.suspend(to: stateURL, resumeOnFailure: previousState == .running)
                     Task { @MainActor in
                         guard let self else { return }
                         self.qemuBackend = nil
@@ -356,8 +373,14 @@ public final class VMController: NSObject, ObservableObject {
                     Task { @MainActor in
                         guard let self else { return }
                         self.lastErrorMessage = error.localizedDescription
-                        self.runtimeState = .running
-                        self.startTelemetryLoop()
+                        if self.qemuBackend === backend {
+                            // Save failed but QEMU is alive and was resumed (or left paused).
+                            self.runtimeState = previousState
+                            if previousState == .running { self.startTelemetryLoop() }
+                        } else if self.runtimeState == .saving {
+                            // QEMU died during the save.
+                            self.runtimeState = .error(error.localizedDescription)
+                        }
                     }
                 }
             }
@@ -430,7 +453,7 @@ public final class VMController: NSObject, ObservableObject {
         }
     }
 
-    public func requestGracefulStop(gracefulTimeoutSeconds: Double = 4.5) {
+    public func requestGracefulStop(gracefulTimeoutSeconds: Double = 90) {
         if runtimeState == .stopping {
             forceStop()
             return
@@ -455,7 +478,7 @@ public final class VMController: NSObject, ObservableObject {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 if osFamily.isWindows {
                     backend.notifyGuestAgent(
-                        CoherenceHostCommand(cmd: "exec", id: "shutdown", command: "shutdown.exe /s /t 0 /f", shell: "cmd")
+                        CoherenceHostCommand(cmd: "exec", id: "shutdown", command: "shutdown.exe /s /t 0", shell: "cmd")
                     )
                 } else if osFamily.isLinux {
                     backend.notifyGuestAgent(
@@ -1116,7 +1139,12 @@ public final class VMController: NSObject, ObservableObject {
         memoryResidentMB = qemuBackend != nil
             ? Int(info.pti_resident_size / (1024 * 1024))
             : min(record.config.memoryMB, max(256, Int(info.pti_resident_size / (1024 * 1024))))
-        let totalNS = info.pti_total_user &+ info.pti_total_system
+        // proc_taskinfo CPU times are Mach absolute-time ticks (125/3 ns each on Apple Silicon),
+        // not nanoseconds; without the conversion CPU% read ~41x too low.
+        var timebase = mach_timebase_info_data_t()
+        mach_timebase_info(&timebase)
+        let ticks = info.pti_total_user &+ info.pti_total_system
+        let totalNS = timebase.denom == 0 ? ticks : ticks / UInt64(timebase.denom) &* UInt64(timebase.numer)
         let now = Date()
         if let prevDate = prevCPUSampleDate, totalNS >= prevCPUTimeNS {
             let wallNS = now.timeIntervalSince(prevDate) * 1_000_000_000.0

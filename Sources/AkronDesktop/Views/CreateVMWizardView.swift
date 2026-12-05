@@ -28,6 +28,7 @@ struct CreateVMWizardView: View {
     @State private var unattendedPassword: String = "akron"
     @State private var startImmediately: Bool = true
     @State private var errorMessage: String?
+    @State private var isCreating = false
 
     init(initialOS: OSFamily? = nil, initialISOPath: String? = nil) {
         let os = initialOS ?? .windows11
@@ -438,10 +439,14 @@ struct CreateVMWizardView: View {
                 }
                 .buttonStyle(.borderedProminent)
             } else {
+                if isCreating {
+                    ProgressView().controlSize(.small)
+                }
                 Button("Create Virtual Machine") {
                     createAndMaybeStart()
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(isCreating)
             }
         }
         .padding(.horizontal, 24)
@@ -474,23 +479,14 @@ struct CreateVMWizardView: View {
         )
 
         let startedAt = Date()
-        var resolvedISO = isoPath.isEmpty ? nil : isoPath
-        if selectedOS == .windows11, enableUnattended, let rawISO = resolvedISO {
-            let npURL = appState.store.imagesDirectory.appendingPathComponent("Win11_ARM64-noprompt.iso")
-            if let patched = try? UnattendedProvisioner.prepareNoPromptWindows11ISO(sourceISO: URL(fileURLWithPath: rawISO), outputISO: npURL) {
-                resolvedISO = patched.path
-            }
-        }
-
-        var resolvedExtraISO = additionalISOPath.isEmpty ? nil : additionalISOPath
-        if let rawExtra = resolvedExtraISO, URL(fileURLWithPath: rawExtra).pathExtension.lowercased() == "exe" {
-            let isoOut = appState.store.imagesDirectory.appendingPathComponent("akron-guest-tools.iso")
-            if let prepared = try? UnattendedProvisioner.prepareWindowsGuestToolsISO(executableURL: URL(fileURLWithPath: rawExtra), destinationISO: isoOut) {
-                resolvedExtraISO = prepared.path
-            }
-        }
-
-        let config = VMConfig(
+        let selectedOS = self.selectedOS
+        let enableUnattended = self.enableUnattended
+        let rawISO = isoPath.isEmpty ? nil : isoPath
+        let rawExtra = additionalISOPath.isEmpty ? nil : additionalISOPath
+        let imagesDir = appState.store.imagesDirectory
+        let store = appState.store
+        let importURL = importDiskPath.isEmpty ? nil : URL(fileURLWithPath: importDiskPath)
+        let baseConfig = VMConfig(
             name: trimmedName,
             osFamily: selectedOS,
             cpuCount: cpuCount,
@@ -498,41 +494,67 @@ struct CreateVMWizardView: View {
             diskSizeGB: diskSizeGB,
             storageBus: storageBus,
             hypervisorEngine: hypervisorEngine,
-            isoPath: resolvedISO,
-            additionalISOPath: resolvedExtraISO,
+            isoPath: rawISO,
+            additionalISOPath: rawExtra,
             unattended: unattended,
             enableClipboardSharing: enableClipboard,
             enableAudio: enableAudio,
             enableRosetta: enableRosetta,
             display: DisplayConfig(width: displayWidth, height: displayHeight)
         )
+        let startImmediately = self.startImmediately
 
-        let importURL = importDiskPath.isEmpty ? nil : URL(fileURLWithPath: importDiskPath)
-        do {
-            let record = try appState.createVM(config: config, importDiskURL: importURL)
-            var updated = record.config
-            if enableUnattended && (selectedOS == .windows11 || selectedOS == .ubuntuCloud) {
-                let seedURL = VMBundleStore.unattendedISOURL(in: record.bundleURL)
-                if selectedOS == .windows11 {
-                    try UnattendedProvisioner.generateWindows11UnattendedISO(config: unattended, destinationISO: seedURL)
-                } else {
-                    try UnattendedProvisioner.generateCloudInitSeedISO(config: unattended, instanceID: record.id.uuidString, destinationISO: seedURL)
+        errorMessage = nil
+        isCreating = true
+        // ISO patching (a full multi-GB copy across volumes), disk conversion and seed-ISO generation
+        // used to run on the main thread and beachball the app; do them in the background.
+        Task {
+            defer { isCreating = false }
+            do {
+                let record: VMRecord = try await Task.detached(priority: .userInitiated) {
+                    var config = baseConfig
+                    if selectedOS == .windows11, enableUnattended, let rawISO {
+                        let npURL = imagesDir.appendingPathComponent("Win11_ARM64-noprompt.iso")
+                        if let patched = try? UnattendedProvisioner.prepareNoPromptWindows11ISO(sourceISO: URL(fileURLWithPath: rawISO), outputISO: npURL) {
+                            config.isoPath = patched.path
+                        }
+                    }
+                    if let rawExtra, URL(fileURLWithPath: rawExtra).pathExtension.lowercased() == "exe" {
+                        let isoOut = imagesDir.appendingPathComponent("akron-guest-tools.iso")
+                        if let prepared = try? UnattendedProvisioner.prepareWindowsGuestToolsISO(executableURL: URL(fileURLWithPath: rawExtra), destinationISO: isoOut) {
+                            config.additionalISOPath = prepared.path
+                        }
+                    }
+                    let record = try store.createVM(config: config, importDiskURL: importURL)
+                    var updated = record.config
+                    if enableUnattended && (selectedOS == .windows11 || selectedOS == .ubuntuCloud) {
+                        let seedURL = VMBundleStore.unattendedISOURL(in: record.bundleURL)
+                        if selectedOS == .windows11 {
+                            try UnattendedProvisioner.generateWindows11UnattendedISO(config: config.unattended, destinationISO: seedURL)
+                        } else {
+                            try UnattendedProvisioner.generateCloudInitSeedISO(config: config.unattended, instanceID: record.id.uuidString, destinationISO: seedURL)
+                        }
+                        updated.unattendedISOPath = seedURL.path
+                    }
+                    let elapsed = max(1.0, Date().timeIntervalSince(startedAt))
+                    updated.lastTaskDurationSeconds = elapsed
+                    updated.lastTaskSummary = (importURL != nil ? "Imported" : "Provisioned") + " in \(AppPreferences.formatDuration(elapsed))"
+                    try store.saveConfig(updated, in: record.bundleURL)
+                    return record
+                }.value
+
+                appState.reloadAll()
+                appState.selectedVMID = record.id
+                appState.selectedSidebarItem = .allVMs
+                dismiss()
+                if startImmediately {
+                    let ctrl = appState.controller(for: record)
+                    ctrl.start()
+                    openWindow(id: "vm-console", value: record.id)
                 }
-                updated.unattendedISOPath = seedURL.path
+            } catch {
+                errorMessage = error.localizedDescription
             }
-            let elapsed = max(1.0, Date().timeIntervalSince(startedAt))
-            updated.lastTaskDurationSeconds = elapsed
-            updated.lastTaskSummary = (importURL != nil ? "Imported" : "Provisioned") + " in \(AppPreferences.formatDuration(elapsed))"
-            try appState.store.saveConfig(updated, in: record.bundleURL)
-            appState.reloadAll()
-            dismiss()
-            if startImmediately {
-                let ctrl = appState.controller(for: record)
-                ctrl.start()
-                openWindow(id: "vm-console", value: record.id)
-            }
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 }

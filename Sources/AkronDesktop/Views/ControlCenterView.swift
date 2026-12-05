@@ -636,13 +636,13 @@ struct ControlCenterView: View {
                                     appState.openSettings(for: record.id)
                                 },
                                 onQuickUpdateHardware: { newCPUs, newMemMB, newW, newH, newBoot in
-                                    var updated = record.config
-                                    updated.cpuCount = newCPUs
-                                    updated.memoryMB = newMemMB
-                                    updated.display.width = newW
-                                    updated.display.height = newH
-                                    updated.bootOrder = newBoot
-                                    appState.updateConfig(updated, for: record.bundleURL)
+                                    appState.mutateConfig(of: record) { updated in
+                                        updated.cpuCount = newCPUs
+                                        updated.memoryMB = newMemMB
+                                        updated.display.width = newW
+                                        updated.display.height = newH
+                                        updated.bootOrder = newBoot
+                                    }
                                 },
                                 onClone: {
                                     appState.cloneVM(record)
@@ -771,11 +771,24 @@ private struct VMCardRow: View {
             glossPreset: glossPreset,
             accent: isCoherenceActive ? AkronBrand.emeraldBright : accent
         ) {
-            HStack(spacing: 14) {
-                thumbnailTile
-                metadataColumn
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                rightActionCluster
+            // Pick the widest layout that really fits. The previous single HStack wrapped the action
+            // cluster in fixedSize(), which made its ViewThatFits always choose the full button row;
+            // on a running VM (more buttons + live telemetry) the row overflowed the window and the
+            // card (and its background) spilled off both edges.
+            ViewThatFits(in: .horizontal) {
+                cardRow(compactActions: false)
+                cardRow(compactActions: true)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 14) {
+                        thumbnailTile
+                        metadataColumn
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        actionButtonsRow(compact: false)
+                    }
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, cardVerticalPadding)
@@ -868,7 +881,7 @@ private struct VMCardRow: View {
                     specLabel("\(String(record.config.display.width))×\(String(record.config.display.height))", systemImage: "display")
                 }
             }
-            .font(.caption)
+            .font(.caption.monospacedDigit()) // live CPU/RSS digits must not change the row width
             .foregroundStyle(AkronBrand.subtitleSlate)
 
             ViewThatFits(in: .horizontal) {
@@ -885,7 +898,7 @@ private struct VMCardRow: View {
                     }
                 }
             }
-            .font(.caption)
+            .font(.caption.monospacedDigit()) // live CPU/RSS digits must not change the row width
             .foregroundStyle(AkronBrand.subtitleSlate)
 
             if showCompletionDetail {
@@ -1011,13 +1024,15 @@ private struct VMCardRow: View {
             .fixedSize(horizontal: true, vertical: false)
     }
 
-    private var rightActionCluster: some View {
-        ViewThatFits(in: .horizontal) {
-            actionButtonsRow(compact: false)
-            actionButtonsRow(compact: true)
+    private func cardRow(compactActions: Bool) -> some View {
+        HStack(spacing: 14) {
+            thumbnailTile
+            metadataColumn
+                .frame(maxWidth: .infinity, alignment: .leading)
+            actionButtonsRow(compact: compactActions)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(2)
         }
-        .fixedSize(horizontal: true, vertical: false)
-        .layoutPriority(2)
     }
 
     @ViewBuilder
@@ -1169,6 +1184,7 @@ private struct VMCardRow: View {
                 Image(systemName: "ellipsis.circle")
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden) // the default indicator drew a stray chevron beside the icon
             .frame(width: 24)
         }
     }

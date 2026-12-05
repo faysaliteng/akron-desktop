@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -112,6 +113,10 @@ final class AppState: ObservableObject {
     let autoUpdater = AutoUpdateManager()
     private var isBootstrappingPreferences = true
     private var autoUpdateLoopTask: Task<Void, Never>?
+    /// Forwards per-VM runtime state and Coherence session changes so the sidebar counts, the
+    /// Running/Coherence filters and the app menus re-render when a VM starts, stops or pauses.
+    private var stateForwarders: [UUID: AnyCancellable] = [:]
+    private var coherenceForwarder: AnyCancellable?
 
     init(store: VMBundleStore = VMBundleStore()) {
         self.store = store
@@ -120,6 +125,10 @@ final class AppState: ObservableObject {
         self.isBootstrappingPreferences = false
         try? store.savePreferences(self.preferences)
         self.coherenceManager.bind(appState: self)
+        self.coherenceForwarder = self.coherenceManager.$activeSessions
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
         SleepAssertionManager.shared.setPreventSleep(self.preferences.preventMacSleep)
         self.downloadManager.urlMirrorRules = self.preferences.urlMirrorRules
         reloadAll()
@@ -128,10 +137,20 @@ final class AppState: ObservableObject {
 
     private func startAutoUpdateLoopIfEnabled() {
         autoUpdateLoopTask?.cancel()
+        // Always clear out stale staged/backup app copies and old archives, even with auto-check off.
+        let currentVersion = autoUpdater.currentVersionString
+        Task.detached(priority: .utility) {
+            AutoUpdateManager.pruneUpdateCache(currentVersion: currentVersion)
+        }
         guard preferences.autoCheckForUpdates else { return }
         autoUpdateLoopTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             while let self, !Task.isCancelled {
+                // An update that is already downloaded and staged is not fetched again every 4 hours.
+                if case .readyToInstall = self.autoUpdater.state {
+                    try? await Task.sleep(nanoseconds: 4 * 3600 * 1_000_000_000)
+                    continue
+                }
                 if self.preferences.autoCheckForUpdates {
                     await self.autoUpdater.checkForUpdates(repo: self.preferences.githubReleaseRepo)
                     self.preferences.lastUpdateCheckAt = Date()
@@ -192,6 +211,13 @@ final class AppState: ObservableObject {
         ctrl.onDidBecomeInactive = { [weak self] vmID in
             self?.coherenceManager.exitCoherence(for: vmID)
         }
+        // dropFirst: @Published replays its current value on subscribe, and controllers are often
+        // created lazily from a view body, where publishing a change is not allowed.
+        stateForwarders[record.id] = ctrl.$runtimeState
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
         return ctrl
     }
 
@@ -239,7 +265,14 @@ final class AppState: ObservableObject {
                     store.clearSavedState(in: bundleURL)
                 }
             }
-            try store.saveConfig(config, in: bundleURL)
+            // The snapshot list is owned by the store (create/delete/auto-snapshot write it directly).
+            // Callers hold a config copy that may predate those writes; saving it as-is used to
+            // wipe new snapshots (leaving orphaned disk images) or resurrect deleted ones.
+            var toSave = config
+            if let latest = try? store.reloadRecord(at: bundleURL) {
+                toSave.snapshots = latest.config.snapshots
+            }
+            try store.saveConfig(toSave, in: bundleURL)
             reloadAll()
         } catch {
             bannerError = error.localizedDescription
@@ -426,16 +459,20 @@ final class AppState: ObservableObject {
         preferences.projects[idx].isPinned.toggle()
     }
 
-    func toggleVMPin(_ record: VMRecord) {
-        var updated = record.config
-        updated.isPinned.toggle()
+    /// Applies a change to the config currently on disk, so edits made elsewhere (console audio,
+    /// camera and shared-folder toggles, guest-tools ISO) are not overwritten by a stale copy.
+    func mutateConfig(of record: VMRecord, _ change: (inout VMConfig) -> Void) {
+        var updated = (try? store.reloadRecord(at: record.bundleURL))?.config ?? record.config
+        change(&updated)
         updateConfig(updated, for: record.bundleURL)
     }
 
+    func toggleVMPin(_ record: VMRecord) {
+        mutateConfig(of: record) { $0.isPinned.toggle() }
+    }
+
     func assignVM(_ record: VMRecord, toProject projectID: UUID?) {
-        var updated = record.config
-        updated.projectID = projectID
-        updateConfig(updated, for: record.bundleURL)
+        mutateConfig(of: record) { $0.projectID = projectID }
     }
 
     func projectName(for record: VMRecord) -> String {
@@ -464,7 +501,7 @@ final class AppState: ObservableObject {
             }
             do {
                 try store.deleteVM(at: record.bundleURL)
-                controllers.removeValue(forKey: record.id)
+                controllers.removeValue(forKey: record.id); stateForwarders.removeValue(forKey: record.id)
                 reloadAll()
             } catch {
                 bannerError = error.localizedDescription
@@ -636,7 +673,10 @@ final class AppState: ObservableObject {
 
                     let guestToolsISO = store.effectiveImagesDirectory.appendingPathComponent("akron-guest-tools.iso")
                     if !FileManager.default.fileExists(atPath: guestToolsISO.path) {
-                        _ = try? UnattendedProvisioner.fetchAndBuildWindows11ARM64GuestToolsISO(destinationISO: guestToolsISO)
+                        // Runs several blocking curl downloads; keep it off the main actor so the UI doesn't freeze.
+                        await Task.detached(priority: .userInitiated) {
+                            _ = try? UnattendedProvisioner.fetchAndBuildWindows11ARM64GuestToolsISO(destinationISO: guestToolsISO)
+                        }.value
                     }
                     if FileManager.default.fileExists(atPath: guestToolsISO.path) {
                         cfg.additionalISOPath = guestToolsISO.path
@@ -723,7 +763,9 @@ final class AppState: ObservableObject {
         return base.filter {
             $0.config.name.localizedCaseInsensitiveContains(q) ||
             $0.config.osFamily.displayName.localizedCaseInsensitiveContains(q) ||
-            projectName(for: $0).localizedCaseInsensitiveContains(q)
+            // Only real project names: the "Outside of Project" placeholder used to make every
+            // unassigned VM match searches like "pro", "out" or "of".
+            ($0.config.projectID != nil && projectName(for: $0).localizedCaseInsensitiveContains(q))
         }
     }
 

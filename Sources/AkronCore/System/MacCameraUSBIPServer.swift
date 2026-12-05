@@ -216,8 +216,8 @@ public final class MacCameraUSBIPServer: NSObject, AVCaptureVideoDataOutputSampl
             Darwin.close(lfd)
         }
         for cfd in fds {
+            // handleClient's defer owns close(); closing here as well double-closed the fd.
             Darwin.shutdown(cfd, SHUT_RDWR)
-            Darwin.close(cfd)
         }
         return oldSession
     }
@@ -493,6 +493,8 @@ public final class MacCameraUSBIPServer: NSObject, AVCaptureVideoDataOutputSampl
 
             var noDelay: Int32 = 1
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
+            var noSigPipe: Int32 = 1
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
             stateLock.lock()
             clientFDs.insert(cfd)

@@ -64,8 +64,9 @@ private final class RFBTransport: @unchecked Sendable {
         activeFD = -1
         fdLock.unlock()
         if fd >= 0 {
+            // Only wake the reader; runLoop's defer is the single owner of close(). Closing here
+            // too double-closed the descriptor, which could hit a reused fd (QMP, clipboard, ...).
             Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
         }
     }
 

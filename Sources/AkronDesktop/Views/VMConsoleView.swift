@@ -185,6 +185,7 @@ struct VMConsoleView: View {
     @State private var scaleMode: ConsoleScaleMode = .fit
     @State private var confirmForceOffAlert: Bool = false
     @State private var connectedUSBDevices: [HostUSBDevice] = []
+    @State private var hostCameras: [HostCameraDevice] = []
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var tickCount: Int = 0
@@ -363,6 +364,7 @@ struct VMConsoleView: View {
             Text("Unsaved data inside the guest OS may be lost.")
         }
         .onAppear {
+            refreshHostDevices()
             appState.activeConsoleVMID = controller.record.id
             scaleMode = controller.record.config.consoleScaleMode
             windowCoord.updateGuestResolution(
@@ -383,6 +385,13 @@ struct VMConsoleView: View {
                 controller.saveThumbnail(from: img)
             }
             rfbClient.disconnect()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            // Menu commands (Pause, Force Power Off, screenshot, type clipboard...) target
+            // activeConsoleVMID; it must follow the focused console, not the last one opened.
+            if let win = note.object as? NSWindow, win === windowCoord.window {
+                appState.activeConsoleVMID = controller.record.id
+            }
         }
         .onChange(of: appState.consoleCommandSignal) { _, sig in
             guard let sig, sig.vmID == controller.record.id else { return }
@@ -425,7 +434,16 @@ struct VMConsoleView: View {
                         systemImage: "square.grid.2x2",
                         help: "Open Akron Control Center"
                     ) {
-                        openWindow(id: "control-center")
+                        // WindowGroup opens a new window on every openWindow call; reuse the one that is
+                        // already open so global sheets don't appear in several Control Centers at once.
+                        if let existing = NSApp.windows.first(where: {
+                            ($0.identifier?.rawValue ?? "").hasPrefix("control-center") && $0.canBecomeMain
+                        }) {
+                            if existing.isMiniaturized { existing.deminiaturize(nil) }
+                            existing.makeKeyAndOrderFront(nil)
+                        } else {
+                            openWindow(id: "control-center")
+                        }
                     }
 
                     HeaderIconButton(
@@ -646,14 +664,26 @@ struct VMConsoleView: View {
         .help("Optical CD/DVD & Guest Tools")
     }
 
+    private func refreshHostDevices() {
+        Task {
+            let (usb, cams) = await Task.detached(priority: .utility) {
+                (USBDeviceManager.listConnectedDevices(), MacCameraUSBIPServer.availableCameras())
+            }.value
+            connectedUSBDevices = usb
+            hostCameras = cams
+        }
+    }
+
     private var usbMenu: some View {
         let hasUSB = !controller.runtimeAttachedUSB.isEmpty
         return Menu {
             Button("Refresh Physical USB Devices") {
-                connectedUSBDevices = USBDeviceManager.listConnectedDevices()
+                refreshHostDevices()
             }
             Divider()
-            let list = connectedUSBDevices.isEmpty ? USBDeviceManager.listConnectedDevices() : connectedUSBDevices
+            // Never enumerate devices from body: with nothing plugged in this used to run
+            // `system_profiler` synchronously on every re-render (about once a second).
+            let list = connectedUSBDevices
             if list.isEmpty {
                 Text("No External USB 3.0 Devices Connected")
             } else {
@@ -835,7 +865,7 @@ struct VMConsoleView: View {
     }
 
     private var cameraMenu: some View {
-        let cameras = MacCameraUSBIPServer.availableCameras()
+        let cameras = hostCameras
         let enabled = controller.record.config.enableCamera
         return Menu {
             Text(enabled ? "Mac Camera Passthrough: Active" : "Mac Camera Passthrough: Off")
@@ -1233,7 +1263,14 @@ struct VMConsoleView: View {
         case "liveSnapshot":
             takeInstantLiveSnapshot()
         case "openSettings":
-            showLocalSettings = true
+            if let win = windowCoord.window, win.isVisible {
+                win.makeKeyAndOrderFront(nil)
+                showLocalSettings = true
+            } else {
+                // Console is hidden (e.g. Coherence ordered it out): a sheet on it would be invisible
+                // and undismissable, so open the regular VM Settings sheet instead.
+                appState.settingsVMID = controller.record.id
+            }
         case "shareDownloads":
             shareHostFolder(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads"), name: "Downloads")
         case "shareDesktop":
